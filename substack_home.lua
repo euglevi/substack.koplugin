@@ -275,7 +275,7 @@ function Substack:postItem(entry)
     local right
     if status == "reading" then right = string.format("%d%%", math.floor((percent or 0) * 100))
     elseif status == "finished" then right = "✓"
-    elseif saved then right = _("Saved") end
+    elseif saved then right = _("Downloaded") end
     local item
     local function open()
         if origin then origin.index = item.idx end

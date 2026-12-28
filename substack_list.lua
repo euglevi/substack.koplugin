@@ -541,4 +541,30 @@ function List:onScreenResize()
 end
 List.onSetDimensions = List.onScreenResize
 
+--- Rotation goes to the window on top only, or to all of them: turn the app
+-- underneath first, then lay this list out again.
+function List:onSetRotationMode(mode)
+    if mode ~= nil and mode ~= Screen:getRotationMode() then
+        local reader = package.loaded["apps/reader/readerui"]
+        local files = package.loaded["apps/filemanager/filemanager"]
+        if reader and reader.instance then
+            reader.instance.view:onSetRotationMode(mode)
+        elseif files and files.instance then
+            files.instance:onSetRotationMode(mode)
+        else
+            return
+        end
+    end
+    if self.dimen.w ~= Screen:getWidth() or self.dimen.h ~= Screen:getHeight() then
+        self:onScreenResize()
+        UIManager:setDirty(self, "full")
+    end
+end
+
+--- A list below another one may not hear about a rotation: catch up when shown.
+function List:paintTo(...)
+    if self.dimen.w ~= Screen:getWidth() or self.dimen.h ~= Screen:getHeight() then self:onScreenResize() end
+    return Menu.paintTo(self, ...)
+end
+
 return List

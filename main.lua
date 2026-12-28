@@ -1223,7 +1223,8 @@ function Substack:showDashboard()
         if not fh then showMsg(T(_("Could not write %1"), path)) return end
         fh:write(html)
         fh:close()
-        self:openFile(path, false)
+        -- Opened from the home screen: closing it goes back there.
+        self:openFile(path, self:homeShown() and { kind = "home", tab = Shared.tab } or false)
     end)
 end
 
