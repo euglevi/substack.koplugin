@@ -3,35 +3,96 @@ EPUB 2 builder for single articles and multi-article digests.
 Pure Lua (uses substack_zip), so it can be tested outside KOReader.
 ]]
 
+local Embeds = require("substack_embeds")
 local SH = require("substack_html")
 local Zip = require("substack_zip")
 
 local M = {}
 
+-- Works with articles from older versions too ("Update look of saved articles"
+-- only replaces this file). No "display" rules: those would change the page
+-- structure that highlights point into. Fonts, sizes, margins, line height and
+-- justification are left to KOReader's own settings.
 local CSS = [[
-body { line-height: 1.45; }
-.header { margin-bottom: 0.8em; }
-p.pub { font-size: 0.8em; text-transform: uppercase; letter-spacing: 0.08em; margin: 0 0 0.4em 0; text-indent: 0; }
-h1.title { font-size: 1.6em; margin: 0 0 0.25em 0; text-align: left; line-height: 1.2; }
-p.subtitle { font-size: 1.1em; font-style: italic; margin: 0 0 0.6em 0; text-indent: 0; }
-p.meta { font-size: 0.85em; margin: 0; text-indent: 0; }
+.header { margin: 0 0 1.2em 0; padding-bottom: 0.8em; border-bottom: 1px solid #aaa; }
+p.pub { font-size: 0.8em; font-weight: bold; text-transform: uppercase; letter-spacing: 0.08em; color: #c2410c;
+        margin: 0 0 0.5em 0; text-indent: 0; text-align: left; }
+h1.title { font-size: 1.75em; margin: 0 0 0.3em 0; text-align: left; line-height: 1.15; hyphens: none; }
+p.subtitle { font-size: 1.15em; color: #555; margin: 0 0 0.7em 0; text-indent: 0; text-align: left; line-height: 1.3; hyphens: none; }
+p.meta { font-size: 0.85em; color: #555; margin: 0; text-indent: 0; text-align: left; }
+.header + hr { margin: 0; border: 0; height: 0; }
+.header + p, hr + p, h1 + p, h2 + p, h3 + p, h4 + p, figure + p { text-indent: 0; }
+
+h1, h2, h3, h4, h5, h6 { text-align: left; line-height: 1.25; margin: 1.3em 0 0.4em 0; page-break-after: avoid; hyphens: none; }
+h1 { font-size: 1.4em; }
+h2 { font-size: 1.3em; }
+h3 { font-size: 1.15em; }
+h4, h5, h6 { font-size: 1em; }
+hr { width: 30%; margin: 1.5em auto; border: 0; border-top: 1px solid #888; }
+
 img { max-width: 100%; }
-figure { margin: 1em 0; text-align: center; }
-figcaption, .image-caption { font-size: 0.85em; font-style: italic; text-align: center; }
-blockquote { margin: 1em 0 1em 1em; padding-left: 0.8em; border-left: 3px solid #888; }
-pre { white-space: pre-wrap; font-size: 0.85em; }
-.paywall { border: 1px solid #000; padding: 0.6em; margin-top: 1.5em; }
-.footer { font-size: 0.8em; margin-top: 2em; }
-.footnote { font-size: 0.9em; }
-.img-alt { font-style: italic; }
+img.wide { width: 100%; }
+img.tall { width: 55%; }
+.lead { margin: 0 0 1.2em 0; text-align: center; }
+figure { margin: 1.2em 0; text-align: center; page-break-inside: avoid; }
+figcaption, .image-caption, p.caption { font-size: 0.8em; color: #555; font-style: normal; text-align: center;
+        text-indent: 0; margin: 0.4em 0 0 0; line-height: 1.3; }
+.img-alt { font-size: 0.85em; font-style: italic; color: #555; }
+.gallery { margin: 1.2em 0; text-align: center; }
+p.gallery-image { text-indent: 0; text-align: center; margin: 0 0 0.5em 0; }
+
+blockquote { margin: 1em 0 1em 0.4em; padding: 0 0 0 0.9em; border-left: 3px solid #999; }
+blockquote p { text-indent: 0; margin: 0 0 0.6em 0; }
+.pullquote { margin: 1.4em 1em; padding: 0.7em 0; border-top: 2px solid #c2410c; border-bottom: 2px solid #c2410c;
+        page-break-inside: avoid; }
+.pullquote p { font-size: 1.2em; line-height: 1.3; text-align: center; text-indent: 0; margin: 0; hyphens: none; }
+
+ul, ol { margin: 0.8em 0; padding-left: 1.5em; }
+li { margin: 0 0 0.35em 0; }
+li p { text-indent: 0; margin: 0; }
+table { border-collapse: collapse; margin: 1em auto; font-size: 0.85em; }
+th, td { border: 1px solid #aaa; padding: 0.3em 0.5em; text-align: left; vertical-align: top; }
+th { background-color: #eee; }
+td p, th p { text-indent: 0; margin: 0; }
+pre { white-space: pre-wrap; font-size: 0.8em; background-color: #f2f2f2; padding: 0.7em; margin: 1em 0; text-align: left; }
+code { font-size: 0.9em; }
+
+.card { border: 1px solid #aaa; padding: 0.7em 0.9em; margin: 1.2em 0; page-break-inside: avoid; }
+.card.tweet { border: 0; border-left: 3px solid #c2410c; padding: 0.1em 0 0.1em 0.9em; }
+.card.quoted { border: 1px solid #aaa; padding: 0.5em 0.7em; margin: 0.6em 0; }
+.card p { text-indent: 0; text-align: left; margin: 0 0 0.35em 0; }
+p.card-source, p.card-meta { font-size: 0.8em; color: #555; }
+p.card-title { font-weight: bold; line-height: 1.25; }
+p.card-text { font-size: 0.9em; line-height: 1.35; }
+p.button-link { text-align: center; text-indent: 0; font-weight: bold; margin: 1em 0; }
+p.media-note, p.embed { font-size: 0.85em; font-style: italic; color: #555; text-indent: 0; text-align: center; margin: 1em 0; }
+
+a.footnote-anchor { font-size: 0.75em; vertical-align: super; line-height: 0; text-decoration: none; }
+.footnote { font-size: 0.85em; margin: 0.8em 0 0 0; }
+.footnote p { text-indent: 0; }
+a.footnote-number { font-weight: bold; text-decoration: none; }
+
+.paywall { border: 2px solid #000; padding: 0.7em 0.9em; margin: 1.5em 0; }
+.paywall p { text-indent: 0; margin: 0; }
+.end { page-break-inside: avoid; margin-top: 2em; padding-top: 1em; border-top: 1px solid #aaa; }
+p.next { font-size: 1.1em; font-weight: bold; text-align: center; text-indent: 0; margin: 0 0 0.8em 0; }
+p.footer, .footer { font-size: 0.8em; color: #555; text-align: center; text-indent: 0; margin: 0; }
+
 h2.comments-title { margin-top: 1.5em; }
 .comment { margin: 0 0 1em 0; }
-.comment.reply { margin-left: 1.5em; }
+.comment.reply { margin-left: 1em; padding-left: 0.7em; border-left: 1px solid #aaa; }
 .comment p { text-indent: 0; margin: 0.2em 0; }
-p.comment-meta { font-size: 0.85em; }
-.digest-title { text-align: center; margin-top: 30%; }
-.digest-toc p { text-indent: 0; margin: 0.4em 0; }
+p.comment-meta { font-size: 0.8em; color: #555; }
+.digest-title { text-align: center; margin-top: 20%; }
+.digest-toc p { text-indent: 0; margin: 0.6em 0; }
+.digest-toc .meta { font-size: 0.85em; color: #555; }
 ]]
+M.CSS = CSS
+
+-- A link the plugin catches when tapped, so it always leads to what is next
+-- in the Inbox at that moment. See Substack:hookNextLink.
+M.NEXT_LINK = "substack://next"
+local NEXT = '<p class="next"><a href="' .. M.NEXT_LINK .. '">Next unread article →</a></p>'
 
 local MEDIA = {
     jpg = "image/jpeg", jpeg = "image/jpeg", png = "image/png", gif = "image/gif",
@@ -57,26 +118,30 @@ function M.articleFragment(a)
     local parts = { '<div class="header">' }
     if a.publication then parts[#parts + 1] = '<p class="pub">' .. SH.escape(a.publication) .. '</p>' end
     parts[#parts + 1] = '<h1 class="title">' .. SH.escape(a.title) .. '</h1>'
-    if a.subtitle and a.subtitle ~= "" then
+    if a.subtitle and a.subtitle:find("[%w\128-\255]") and not a.subtitle:match("^…$") then
         parts[#parts + 1] = '<p class="subtitle">' .. SH.escape(a.subtitle) .. '</p>'
     end
     local meta = {}
     if a.author then meta[#meta + 1] = SH.escape(a.author) end
-    if a.date then meta[#meta + 1] = SH.escape(a.date) end
+    if a.date then meta[#meta + 1] = SH.escape(Embeds.longDate(a.date) or a.date) end
     local rt = SH.readingTime(a.words)
     if rt then meta[#meta + 1] = rt end
     if #meta > 0 then parts[#parts + 1] = '<p class="meta">' .. table.concat(meta, " · ") .. '</p>' end
-    parts[#parts + 1] = '</div><hr/>'
+    parts[#parts + 1] = '</div>'
+    if a.lead then
+        parts[#parts + 1] = '<div class="lead"><img src="' .. SH.escape(a.lead) .. '" alt=""/></div>'
+    end
     parts[#parts + 1] = a.body or ""
     if a.paywalled then
         parts[#parts + 1] = '<div class="paywall"><p><b>This post is for paid subscribers.</b> '
             .. 'Only the free preview was available. If you subscribe, sign in under Substack → Account '
             .. 'and re-download this post.</p></div>'
     end
+    parts[#parts + 1] = '<div class="end">' .. NEXT
     if a.url then
-        parts[#parts + 1] = '<p class="footer">Original: <a href="' .. SH.escape(a.url) .. '">'
-            .. SH.escape(a.url) .. '</a></p>'
+        parts[#parts + 1] = '<p class="footer"><a href="' .. SH.escape(a.url) .. '">Original post on Substack</a></p>'
     end
+    parts[#parts + 1] = '</div>'
     return table.concat(parts)
 end
 
@@ -155,6 +220,7 @@ end
 -- a = { title, subtitle, author, publication, date, url, words, paywalled, id,
 --       body = XHTML fragment (images referenced as "images/<name>"),
 --       images = { {name=, path=}, ... }, cover = {name=, path=} | nil,
+--       lead = "images/<name>" of a picture to show under the header | nil,
 --       comments = XHTML fragment | nil }
 function M.buildArticle(out_path, a)
     -- The background sync and the foreground use different endings, so they
@@ -184,7 +250,7 @@ function M.buildArticle(out_path, a)
     table.insert(spine, "article")
     table.insert(points, { label = a.title, src = "article.xhtml" })
     if a.comments then
-        zip:add("OEBPS/comments.xhtml", xhtml("Comments", a.comments))
+        zip:add("OEBPS/comments.xhtml", xhtml("Comments", a.comments .. '<div class="end">' .. NEXT .. "</div>"))
         table.insert(manifest, { id = "comments", href = "comments.xhtml", type = "application/xhtml+xml" })
         table.insert(spine, "comments")
         table.insert(points, { label = "Comments", src = "comments.xhtml" })
@@ -199,6 +265,36 @@ function M.buildArticle(out_path, a)
     zip:add("OEBPS/toc.ncx", ncx(meta, points))
     zip:add("OEBPS/nav.xhtml", nav(meta.title, points))
     return finish(zip, tmp, out_path)
+end
+
+--- Gives an article saved by an older version the current stylesheet. The text
+-- isn't touched, so progress and highlights stay valid. Returns true if it was
+-- changed, false if it was already current, or nil, err.
+function M.restyle(path)
+    local entries = Zip.read(path)
+    local at, last
+    for i, e in ipairs(entries or {}) do
+        if e.name == "OEBPS/style.css" then at = i end
+        last = e.name
+    end
+    -- The list of contents is written last: without it the file wasn't read completely.
+    if not at or last ~= "OEBPS/nav.xhtml" then return nil, "not an article from this plugin" end
+    if entries[at].data == CSS then return false end
+    local tmp = path .. ".part"
+    local zip, err = Zip.newWriter(tmp)
+    if not zip then return nil, err end
+    for i, e in ipairs(entries) do zip:add(e.name, i == at and CSS or e.data) end
+    zip:close()
+    -- Check the copy before it replaces the original.
+    local copy = Zip.read(tmp)
+    local same = copy and #copy == #entries
+    for i, e in ipairs(same and entries or {}) do
+        if copy[i].name ~= e.name or (i ~= at and copy[i].data ~= e.data) then same = false break end
+    end
+    if not same then os.remove(tmp) return nil, "could not write a correct copy" end
+    local ok, rerr = os.rename(tmp, path)
+    if not ok then os.remove(tmp) return nil, rerr end
+    return true
 end
 
 --- Builds a digest EPUB from article EPUBs this plugin created.
@@ -230,9 +326,10 @@ function M.buildDigest(out_path, title, items)
                 local comments = files["OEBPS/comments.xhtml"]
                 comments = comments and comments:match("<body[^>]*>(.*)</body>")
                 if comments then body = body .. fix(comments) end
+                body = body:gsub('<p class="next">.-</p>', "") -- the next chapter follows anyway
                 for name, data in pairs(files) do
                     local img = name:match("^OEBPS/images/(.+)$")
-                    if img and not img:match("^cover%.") then
+                    if img and (not img:match("^cover%.") or body:find(prefix .. img, 1, true)) then
                         n_img = n_img + 1
                         local href = prefix .. img
                         zip:add("OEBPS/" .. href, data)

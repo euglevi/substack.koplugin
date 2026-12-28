@@ -368,6 +368,31 @@ local function guardHistory()
     end
 end
 
+--- Catches taps on the "Next unread article" link at the end of our articles.
+function Substack:hookNextLink(file)
+    local link_module = self.ui.link
+    if not link_module or link_module._substack_hooked then return end
+    link_module._substack_hooked = true
+    local orig = link_module.onGotoLink
+    link_module.onGotoLink = function(this, link, ...)
+        local target = type(link) == "table" and link.xpointer
+        if type(target) == "string" and target:sub(1, #Epub.NEXT_LINK) == Epub.NEXT_LINK then
+            -- Not from inside the tap handler: this closes the document.
+            UIManager:nextTick(function() self:readNext(file) end)
+            return true
+        end
+        return orig(this, link, ...)
+    end
+end
+
+--- Marks this article finished and opens the next one in the Inbox.
+function Substack:readNext(file)
+    self.library:setOverride(file, "finished")
+    self:setKOStatus(file, "complete")
+    local nxt = self.library:nextUnread(file)
+    if nxt then self:openFile(nxt.path) else self:showEndOfArticle(file) end
+end
+
 --- When a Substack article is opened: clear a manual "unread" flag and hook
 -- KOReader's end-of-book action to offer the next unread article.
 function Substack:onReaderReady()
@@ -388,6 +413,7 @@ function Substack:onReaderReady()
     end
     if not file or not self.library:get(file) then return end
     self.library:touch(file)
+    self:hookNextLink(file)
     local status = self.ui.status
     if status and not status._substack_hooked and self.settings:nilOrTrue("end_prompt") then
         status._substack_hooked = true
@@ -1995,11 +2021,46 @@ function Substack:settingsMenu()
     }
 end
 
+function Substack:restyleAll()
+    Trapper:wrap(function()
+        local by_hash = G_reader_settings:readSetting("document_metadata_folder") == "hash"
+        local open_file = self:openFilePath()
+        local todo, changed, skipped, failed = {}, 0, 0, 0
+        for path in pairs(self.library.articles) do
+            if path:match("%.epub$") then todo[#todo + 1] = path end
+        end
+        for i, path in ipairs(todo) do
+            if i % 5 == 1 and not Trapper:info(T(_("Updating articles… %1 / %2\n\nTap to stop."), i, #todo)) then break end
+            if path == open_file or (by_hash and DocSettings:hasSidecarFile(path)) then
+                -- Open now, or its progress is filed under the file's contents.
+                skipped = skipped + 1
+            else
+                local ok, err = Epub.restyle(path)
+                if ok then changed = changed + 1
+                elseif ok == nil then
+                    failed = failed + 1
+                    logger.warn("Substack: could not restyle", path, err)
+                end
+            end
+        end
+        Trapper:clear()
+        local text = changed > 0 and T(_("Updated %1 article(s)."), changed) or _("Nothing needed updating.")
+        if skipped > 0 then text = text .. "\n\n" .. T(_("%1 left as they were, because changing them now could lose your place in them."), skipped) end
+        if failed > 0 then text = text .. "\n\n" .. T(_("%1 could not be updated."), failed) end
+        showMsg(text)
+    end)
+end
+
 function Substack:libraryMenu()
     return {
         { text = _("Archive (finished)"), callback = function() self:showLibraryList("archive") end },
         { text = _("Kept & highlighted"), callback = function() self:showLibraryList("kept") end },
         { text = _("All saved articles"), callback = function() self:showLibraryList("all") end, separator = true },
+        {
+            text = _("Update look of saved articles"),
+            help_text = _("Gives articles downloaded with an older version the current page style. Works offline; progress and highlights stay. The new header, cards and end link need a re-download."),
+            callback = function() self:restyleAll() end,
+        },
         { text = _("Digests"), callback = function() self:showDigests() end },
         {
             text = _("Make a digest of unread articles"),

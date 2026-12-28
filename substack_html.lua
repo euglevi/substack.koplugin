@@ -5,6 +5,8 @@ tested with a plain Lua interpreter).
 
 local M = {}
 
+local Embeds = require("substack_embeds")
+
 local function trim(s)
     return (s:gsub("^%s+", ""):gsub("%s+$", ""))
 end
@@ -366,7 +368,7 @@ end
 --- Removes Substack UI chrome (subscribe buttons, icons, forms…) from body HTML.
 function M.cleanBody(html)
     if type(html) ~= "string" then return "" end
-    local s = html
+    local s = Embeds.convert(html)
     s = s:gsub("<!%-%-.-%-%->", "")
     s = s:gsub("<script.-</script>", "")
     s = s:gsub("<style.-</style>", "")
@@ -380,7 +382,7 @@ function M.cleanBody(html)
     s = s:gsub('<p class="button%-wrapper".-</p>', "")
     s = s:gsub('<div class="subscription%-widget.-</div>%s*</div>', "")
     -- Image links open a zoomed copy on the web; unwrap them.
-    s = s:gsub('<a[^>]-class="image%-link[^"]*"[^>]*>', "")
+    s = Embeds.replace(s, "a", "image-link", function(_attrs, inner) return inner:match("<img[^>]*>") or "" end)
     -- Embedded media (YouTube, Spotify, tweets…) can't play here: link to them.
     s = s:gsub("<iframe[^>]-src=\"([^\"]+)\"[^>]*>.-</iframe>", function(src)
         return '<p class="embed"><a href="' .. src .. '">[Embedded media]</a></p>'
@@ -435,6 +437,8 @@ function M.toXhtml(html)
     s = s:gsub('<div class="footnote"([^>]*)>%s*<a id="([^"]+)"', function(attrs, id)
         return '<div class="footnote" id="' .. id .. '" epub:type="footnote"' .. attrs .. '><a'
     end)
+    -- The number at the start of the note's text instead of on a line of its own.
+    s = s:gsub('(<a[^>]-class="footnote%-number"[^>]*>[^<]*</a>)%s*(<div class="footnote%-content">%s*<p>)', "%2%1 ")
     return s
 end
 
@@ -468,6 +472,24 @@ local function imgSrc(tag)
     return tag:match('%ssrc="([^"]+)"') or tag:match("%ssrc='([^']+)'")
 end
 
+--- What identifies an uploaded image whatever its address (size, CDN or not).
+function M.imageKey(url)
+    if type(url) ~= "string" then return nil end
+    return url:match("(%x%x%x%x%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x+)[^/]*$") or url
+end
+
+--- Does the post open with a picture, or contain this one anywhere?
+function M.hasImage(html, url)
+    local first = html:find("<img%s")
+    if first and M.countWords(html:sub(1, first - 1)) < 40 then return true end
+    local key = M.imageKey(url)
+    for tag in html:gmatch("<img[^>]*>") do
+        local src = tag:match('%ssrc="([^"]+)"')
+        if src and key and M.imageKey(unescapeAttr(src)) == key then return true end
+    end
+    return false
+end
+
 local function isTiny(tag)
     local w = tonumber(tag:match('%swidth="(%d+)"') or "")
     local h = tonumber(tag:match('%sheight="(%d+)"') or "")
@@ -499,7 +521,13 @@ function M.rewriteImages(html, map)
         local alt = tag:match('%salt="([^"]*)"') or ""
         local loc = src and map[unescapeAttr(src)]
         if loc then
-            return '<img src="' .. M.escape(loc) .. '" alt="' .. alt .. '"/>'
+            -- Substack puts the size in the file name. Wide pictures and charts fill
+            -- the line, as on the web. Tall ones are held back, or they take a page of
+            -- their own and leave the one before half empty.
+            local w, h = unescapeAttr(src):match("_(%d+)x(%d+)%.%w+$")
+            w, h = tonumber(w), tonumber(h)
+            local shape = w and h and w >= 600 and (w >= h * 1.2 and "wide" or (h >= w * 1.2 and "tall")) or nil
+            return '<img' .. (shape and (' class="' .. shape .. '"') or "") .. ' src="' .. M.escape(loc) .. '" alt="' .. alt .. '"/>'
         end
         if alt ~= "" and not isTiny(tag) then
             return '<span class="img-alt">[' .. alt .. ']</span>'

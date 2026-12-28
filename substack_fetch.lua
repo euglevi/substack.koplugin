@@ -149,7 +149,7 @@ function Fetch:saveArticle(host, pub_name, post)
     body = SH.cleanBody(body or "")
 
     local width = self.image_width
-    local map, images, cover = {}, {}, nil
+    local map, images, cover, lead = {}, {}, nil, nil
     local cover_url = str(post.cover_image)
     if width then
         local list = SH.collectImages(body)
@@ -162,8 +162,13 @@ function Fetch:saveArticle(host, pub_name, post)
             end
         end
         if cover_url then
-            local fname = self:fetchImage(cover_url, "cover", 600)
-            if fname then cover = { name = fname, path = self.tmp .. "/" .. fname } end
+            -- Also shown under the header, unless the post brings its own picture.
+            local as_lead = not SH.hasImage(body, cover_url)
+            local fname = self:fetchImage(cover_url, "cover", as_lead and width or 600)
+            if fname then
+                cover = { name = fname, path = self.tmp .. "/" .. fname }
+                lead = as_lead and ("images/" .. fname) or nil
+            end
         end
     end
     body = SH.toXhtml(SH.rewriteImages(body, map))
@@ -200,7 +205,7 @@ function Fetch:saveArticle(host, pub_name, post)
         title = meta.title, subtitle = meta.subtitle, author = meta.author, publication = pub_name,
         date = meta.date, url = meta.url, words = meta.words, id = meta.id,
         paywalled = paid and not self.logged_in,
-        body = body, images = images, cover = cover, comments = comments_xhtml,
+        body = body, images = images, cover = cover, lead = lead, comments = comments_xhtml,
         part_suffix = self.part_suffix,
     })
     emptyDir(self.tmp)
