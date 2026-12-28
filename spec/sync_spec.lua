@@ -11,7 +11,7 @@ local function run(o)
     local ctx = {
         mode = o.mode or "full", publications = o.pubs or {}, people = o.people or {},
         per_pub = o.per_pub or 3, max_new = o.max_new or 20, cutoff = o.cutoff or "", skip_podcasts = o.skip_podcasts,
-        saved = o.saved_posts ~= nil, low_space = o.low_space or function() return false end,
+        saved = o.saved_posts ~= nil, download = o.download, low_space = o.low_space or function() return false end,
         net = {
             archive = function(_, host) if o.posts[host] then return o.posts[host] end return nil, "HTTP 500" end,
             publicationInfo = function() return "Real Name", "https://logo", true end,
@@ -45,7 +45,7 @@ local A = { post("a3", "2026-12-03"), post("a2", "2026-12-02"), post("a1", "2026
 --- Stand-in for the plugin, for apply/commit.
 local function plugin(pubs)
     return {
-        publications = pubs, cache = { flush = function() end }, saveSettings = function() end,
+        publications = pubs, cache = { flush = function() end, saveSetting = function() end }, saveSettings = function() end,
         pubByHost = function(_, h) for _i, p in ipairs(pubs) do if p.host == h then return p end end end,
         personById = function() end, cachePosts = function() end,
         library = { add = function() end, removeOlderCopies = function() end }, openFilePath = function() end,
@@ -75,6 +75,14 @@ return {
     ["check mode downloads nothing and keeps the last-seen date"] = function(t)
         local got, recs = run{ mode = "check", pubs = { pub("a") }, posts = { a = A } }
         t.eq(got, {}) t.eq(#recs.pub[1].posts, 3) t.eq(recs.pub[1].last_seen, nil)
+    end,
+    ["automatic download off: lists refresh, nothing is downloaded"] = function(t)
+        local pubs = { pub("a", { last_seen = "2026-12-01" }), pub("m", { muted = true }) }
+        local got, recs = run{ download = false, pubs = pubs, posts = { a = A, m = A }, people = { { id = 1, name = "P" } },
+            feed = { { host = "x", post = post("x1", "2026-12-09") } }, saved_posts = { { host = "s", slug = "s1", post = post("s1", "2020") } } }
+        t.eq(got, {}) t.eq(#recs.pub[1].posts, 3) t.eq(recs.pub[1].fresh, 2) t.eq(recs.pub[2].fresh, 0)
+        t.eq(#recs.saved_list[1].entries, 1) t.eq(recs.person, nil)
+        commit(pubs, recs, true) t.eq(pubs[1].last_seen, "2026-12-03")
     end,
     ["last-seen moves on only after a complete, successful sync"] = function(t)
         local pubs = { pub("a") }

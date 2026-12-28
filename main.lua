@@ -30,7 +30,7 @@ local Net = require("substack_net")
 local Export = require("substack_export")
 local Sync = require("substack_sync")
 
-local VERSION = "3.0"
+local VERSION = "3.1"
 -- Recent posts remembered per publication for offline browsing. Kept modest so
 -- the cache stays small even when following dozens of publications.
 local CACHE_PER_PUB = 40
@@ -1072,14 +1072,14 @@ end
 -- Settings a "reset to defaults" clears: everything the Settings menu sets.
 -- Not publications, sign-in (cookie, email) or the download folder.
 local DEFAULT_RESET_KEYS = {
-    "auto_sync", "weekly_digest", "per_pub", "image_quality", "comments", "podcasts",
+    "auto_sync", "auto_download", "weekly_digest", "per_pub", "image_quality", "comments", "podcasts",
     "end_prompt", "hide_from_history", "cleanup_days", "short_minutes", "inbox_sort",
     "weekly_goal", "sync_saved", "max_per_sync", "wifi_off_after_sync", "return_to_bookshelf",
     "sync_days", "group_by_writer", "collapsed_writers",
 }
 
 local BACKUP_SETTINGS = {
-    "auto_sync", "per_pub", "image_quality", "comments", "end_prompt", "hide_from_history",
+    "auto_sync", "auto_download", "per_pub", "image_quality", "comments", "end_prompt", "hide_from_history",
     "cleanup_days", "sync_saved", "weekly_digest", "short_minutes", "inbox_sort", "weekly_goal", "podcasts", "max_per_sync", "wifi_off_after_sync", "return_to_bookshelf",
     "sync_days", "group_by_writer",
 }
@@ -1879,6 +1879,15 @@ function Substack:settingsMenu()
             checked_func = function() return self.settings:isTrue("auto_sync") end,
             callback = function()
                 self.settings:saveSetting("auto_sync", not self.settings:isTrue("auto_sync"))
+                self.settings:flush()
+            end,
+        },
+        {
+            text = _("Download new posts automatically"),
+            help_text = _("Off: a sync only refreshes the lists, and you choose under Latest. Tap a post to download and read it, or long-press it to save it for later. Posts by people you follow who have no publication of their own aren't in Latest; find those under Publications."),
+            checked_func = function() return self.settings:nilOrTrue("auto_download") end,
+            callback = function()
+                self.settings:saveSetting("auto_download", not self.settings:nilOrTrue("auto_download"))
                 self.settings:flush()
             end,
         },

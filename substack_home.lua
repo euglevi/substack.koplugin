@@ -346,7 +346,8 @@ end
 -- index: the item to show (to return where an article was opened from).
 function Substack:showHome(tab, index)
     self:scanLibrary()
-    tab = tab or Shared.tab or "inbox"
+    -- When posts aren't downloaded by themselves, Latest is where to choose them.
+    tab = tab or Shared.tab or (self.settings:nilOrTrue("auto_download") and "inbox" or "latest")
     if self:homeShown() then
         -- Close whatever was opened on top of it.
         for i = #Shared.menus, 1, -1 do
@@ -419,6 +420,10 @@ function Substack:tabEmpty(tab)
     if tab == "inbox" and Shared.short_only then
         return { text = _("No short articles in your Inbox right now."), button = _("Show all articles"),
                  callback = function() Shared.short_only = nil self:refreshMenus() end }
+    end
+    if tab == "inbox" and not self.settings:nilOrTrue("auto_download") then
+        return { text = _("Nothing to read here. Posts you download under Latest appear in your Inbox."),
+                 button = _("Go to Latest"), callback = function() self:switchTab("latest") end }
     end
     if tab == "inbox" and #self.library:list("all") > 0 then
         return { text = _("You're all caught up."), button = _("Sync now"), callback = function() self:sync() end }
@@ -681,7 +686,9 @@ function Substack:homeMenu(list)
         end)
         add(_("Mark all as finished…"), function() self:markAllFinished(Shared.short_only and "short" or "inbox") end)
     elseif Shared.tab == "latest" then
-        add(_("Refresh the list only"), function() Sync.start({ mode = "check" }) end)
+        if self.settings:nilOrTrue("auto_download") then
+            add(_("Refresh the list only"), function() Sync.start({ mode = "check" }) end)
+        end
         add(_("Save all in this list for offline…"), function() self:confirmSaveAll(Shared.latest_entries or {}) end)
     elseif Shared.tab == "saved" then
         if self:isLoggedIn() then add(_("Refresh this list"), function() Sync.start({ mode = "saved" }) end) end

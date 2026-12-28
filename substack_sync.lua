@@ -50,14 +50,17 @@ end
 --- ctx = {
 --   mode = "full" | "check" (only refresh the post lists) | "saved" (only the saved list),
 --   net, fetch, publications, people, per_pub, max_new, cutoff (ISO date or ""),
+--   download = false to only refresh the lists and let the person choose,
 --   skip_podcasts, saved = include posts saved in the Substack app,
 --   low_space = function() -> low?, free_mb; prefetch = function(cover_url) }
 -- emit(record) returns false when the person asked to stop.
 function Sync.task(ctx, emit)
     local net, fetch = ctx.net, ctx.fetch
     local full = ctx.mode == "full"
+    local downloads = full and ctx.download ~= false
     local pubs = ctx.mode == "saved" and {} or ctx.publications
-    local people = full and ctx.people or {}
+    -- (Their posts only arrive as downloads. Skipped, they are picked up later.)
+    local people = downloads and ctx.people or {}
     local by_host = {}
     for _i, p in ipairs(ctx.publications) do by_host[p.host] = p end
 
@@ -106,7 +109,9 @@ function Sync.task(ctx, emit)
                 end
                 if full then
                     rec.last_seen = newest
-                    if pub.auto ~= false and not pub.muted then
+                    if not downloads then
+                        rec.fresh = not pub.muted and #candidates or 0
+                    elseif pub.auto ~= false and not pub.muted then
                         for j = 1, math.min(ctx.per_pub, #candidates) do
                             if not fetch:isSaved(pub.name, candidates[j]) then addToPool(pub, candidates[j]) end
                         end
@@ -178,7 +183,7 @@ function Sync.task(ctx, emit)
         emit({ t = "article", meta = meta })
         return true
     end
-    if full then
+    if downloads then
         table.sort(pool, function(a, b) return (str(a.post.post_date) or "") > (str(b.post.post_date) or "") end)
         local total = math.min(ctx.max_new, #pool)
         if #pool > total then emit({ t = "skipped", n = #pool - total }) end
@@ -208,7 +213,7 @@ function Sync.task(ctx, emit)
             entries[#entries + 1] = { host = s.host, name = name, post = Fetch.slimPost(s.post) }
         end
         emit({ t = "saved_list", entries = entries })
-        if not full then return end
+        if not downloads then return end
         local n = 0
         for i, e in ipairs(entries) do
             if n >= 10 or low_space then break end
@@ -228,7 +233,7 @@ end
 
 function Sync.newState(mode)
     return { mode = mode or "full", saved = 0, failed = {}, skipped = 0, pubs_seen = {}, people_seen = {},
-             retry_pubs = {}, retry_people = {}, checked = 0 }
+             retry_pubs = {}, retry_people = {}, checked = 0, fresh = 0 }
 end
 
 --- Applies one record from Sync.task to the plugin's data.
@@ -237,6 +242,7 @@ function Sync.apply(plugin, state, r)
         state.progress = r
     elseif r.t == "pub" then
         state.checked = state.checked + 1
+        state.fresh = state.fresh + (r.fresh or 0)
         plugin:cachePosts(r.host, r.posts, true)
         local pub = plugin:pubByHost(r.host)
         if pub then
@@ -362,6 +368,7 @@ function Sync.context(plugin, mode)
         per_pub = plugin.settings:readSetting("per_pub") or 3,
         max_new = plugin.settings:readSetting("max_per_sync") or 20,
         cutoff = plugin:syncCutoff(),
+        download = plugin.settings:nilOrTrue("auto_download"),
         skip_podcasts = (plugin.settings:readSetting("podcasts") or "skip") == "skip",
         saved = plugin:isLoggedIn() and mode ~= "check"
             and (mode == "saved" or plugin.settings:nilOrTrue("sync_saved")),
@@ -382,7 +389,7 @@ function Sync.start(opts)
         plugin = Sync.plugin
         if Sync.current then return end
         local ctx = Sync.context(plugin, mode)
-        local run = { state = Sync.newState(mode), auto = opts.auto, wifi_was_on = wifi_was_on }
+        local run = { state = Sync.newState(mode), list_only = not ctx.download, auto = opts.auto, wifi_was_on = wifi_was_on }
         plugin.settings:saveSetting("last_attempt", os.time())
         local dir = plugin:getDownloadDir()
         local err
@@ -519,6 +526,9 @@ function Sync.report(run, completed, deleted, nothing_reached)
     local summary
     if run.stopped then
         summary = n > 0 and T(_("Sync stopped. %1 new in your Inbox."), n) or _("Sync stopped.")
+    elseif state.mode == "full" and run.list_only then
+        n = state.fresh
+        summary = n == 0 and _("No new posts.") or (n == 1 and _("1 new post under Latest.") or T(_("%1 new posts under Latest."), n))
     elseif state.mode == "full" then
         summary = n == 0 and _("No new articles.") or (n == 1 and _("1 new article in your Inbox.") or T(_("%1 new articles in your Inbox."), n))
         if state.skipped > 0 then
@@ -531,7 +541,7 @@ function Sync.report(run, completed, deleted, nothing_reached)
     elseif summary and not (run.auto and n == 0) then
         Sync.notify(summary)
     end
-    logger.info("Substack: sync done", state.mode, "saved", n, "deleted", deleted, "completed", completed, "stopped", run.stopped)
+    logger.info("Substack: sync done", state.mode, "saved", state.saved, "fresh", state.fresh, "deleted", deleted, "completed", completed, "stopped", run.stopped)
 end
 
 --- Builds the weekly digest (if due) in the background too.
