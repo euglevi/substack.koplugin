@@ -7,12 +7,12 @@ and keep what matters. See README.md.
 local ButtonDialog = require("ui/widget/buttondialog")
 local ConfirmBox = require("ui/widget/confirmbox")
 local DataStorage = require("datastorage")
+local Device = require("device")
 local Dispatcher = require("dispatcher")
 local DocSettings = require("docsettings")
 local InfoMessage = require("ui/widget/infomessage")
 local InputDialog = require("ui/widget/inputdialog")
 local LuaSettings = require("luasettings")
-local Menu = require("ui/widget/menu")
 local NetworkMgr = require("ui/network/manager")
 local Trapper = require("ui/trapper")
 local UIManager = require("ui/uimanager")
@@ -24,68 +24,27 @@ local T = require("ffi/util").template
 
 local SH = require("substack_html")
 local Epub = require("substack_epub")
+local Fetch = require("substack_fetch")
 local Library = require("substack_library")
 local Net = require("substack_net")
 local Export = require("substack_export")
+local Sync = require("substack_sync")
 
-local VERSION = "2.5"
-local PAGE_SIZE = 20
+local VERSION = "3.0"
 -- Recent posts remembered per publication for offline browsing. Kept modest so
 -- the cache stays small even when following dozens of publications.
 local CACHE_PER_PUB = 40
 -- Stop downloading when less than this much space (MB) is left on the device.
 local MIN_FREE_MB = 150
--- "standard" (default) roughly matches a 6–7" e-reader screen; bigger images
--- only make articles slower to open on e-ink.
-local IMAGE_WIDTH = { full = 1200, standard = 900, small = 600 }
+-- ("standard" depends on the screen, see Substack:imageWidth.)
+local IMAGE_WIDTH = { full = 1600, small = 600 }
 
-local function str(v)
-    if type(v) == "string" and v ~= "" then return v end
-    return nil
-end
+local str, mkdirp = Fetch.str, Fetch.mkdirp
 
-local function mkdirp(path)
-    local acc = path:sub(1, 1) == "/" and "/" or ""
-    for part in path:gmatch("[^/]+") do
-        acc = acc .. part
-        if lfs.attributes(acc, "mode") ~= "directory" then
-            local ok, err = lfs.mkdir(acc)
-            if not ok and lfs.attributes(acc, "mode") ~= "directory" then return nil, err end
-        end
-        acc = acc .. "/"
-    end
-    return true
-end
 
-local function isPaid(post)
-    return post.audience == "only_paid" or post.audience == "founding"
-end
 
-local function postDate(post)
-    local d = str(post.post_date)
-    return d and d:sub(1, 10) or nil
-end
 
-local function postAuthor(post)
-    local bylines = post.publishedBylines
-    if type(bylines) == "table" then
-        -- Substack can list the same person twice (e.g. as author and as
-        -- publication owner): keep each name once.
-        local names, seen = {}, {}
-        for _i, b in ipairs(bylines) do
-            if type(b) == "table" and str(b.name) then
-                local name = b.name:gsub("\194\160", " "):gsub("%s+", " "):gsub("^ ", ""):gsub(" $", "")
-                local key = name:lower()
-                if name ~= "" and not seen[key] then
-                    seen[key] = true
-                    names[#names + 1] = name
-                end
-            end
-        end
-        if #names > 0 then return table.concat(names, ", ") end
-    end
-    return nil
-end
+
 
 local function isoDaysAgo(days)
     return os.date("!%Y-%m-%dT%H:%M:%S", os.time() - days * 86400)
@@ -109,22 +68,7 @@ local function showMsg(text, timeout)
     UIManager:show(InfoMessage:new{ text = text, timeout = timeout })
 end
 
---- Minimal post record kept in the offline cache.
-local function slimPost(p)
-    return {
-        id = p.id, title = str(p.title), subtitle = str(p.subtitle), slug = str(p.slug),
-        post_date = str(p.post_date), audience = str(p.audience), type = str(p.type),
-        wordcount = tonumber(p.wordcount), canonical_url = str(p.canonical_url),
-        publication_id = p.publication_id, cover_image = str(p.cover_image),
-        publishedBylines = postAuthor(p) and { { name = postAuthor(p), handle = SH.postHandle(p) } } or nil,
-    }
-end
 
---- The publication's name plus its writer's Substack username in brackets,
--- so it's clear who an article is from.
-local function pubLabel(pub)
-    return SH.whoLabel(pub and pub.name, pub and pub.handle)
-end
 
 --- How far back a sync looks for new posts, in days (0 = no limit).
 -- Older posts are never downloaded automatically, which saves space.
@@ -138,27 +82,40 @@ local SYNC_DAYS_DEFAULT = 7
 --                    instance picks it up and reopens that list.
 local Return = { to = nil, pending = nil, closed = false }
 
+-- Data and open lists are shared by the reader's and the file browser's
+-- instance too: a background sync can finish after switching between them, and
+-- two separate copies would overwrite each other's changes.
+--   settings, cache, library, publications, people = the data
+--   menus = open lists, home = the home screen, tab = its open tab
+local Shared = { menus = {}, positions = {} }
+
 local Substack = WidgetContainer:extend{
     name = "substack",
     is_doc_only = false,
 }
 
 function Substack:init()
-    local dir = DataStorage:getSettingsDir()
-    self.settings = LuaSettings:open(dir .. "/substack.lua")
-    self.cache = LuaSettings:open(dir .. "/substack_cache.lua")
-    self.publications = self.settings:readSetting("publications") or {}
-    -- People you follow on Substack who have no publication of their own (or
-    -- whose publication couldn't be found): synced from their profile.
-    self.people = self.settings:readSetting("people") or {}
+    if not Shared.settings then
+        local dir = DataStorage:getSettingsDir()
+        Shared.settings = LuaSettings:open(dir .. "/substack.lua")
+        Shared.cache = LuaSettings:open(dir .. "/substack_cache.lua")
+        Shared.publications = Shared.settings:readSetting("publications") or {}
+        -- People you follow on Substack who have no publication of their own (or
+        -- whose publication couldn't be found): synced from their profile.
+        Shared.people = Shared.settings:readSetting("people") or {}
+        Shared.library = Library.new{
+            store = LuaSettings:open(dir .. "/substack_library.lua"),
+            lfs = lfs,
+            docsettings = DocSettings,
+        }
+    end
+    self.settings, self.cache, self.library = Shared.settings, Shared.cache, Shared.library
+    self.publications, self.people = Shared.publications, Shared.people
+    self.library:invalidate()
     self.net = Net.new(self.settings)
-    self.library = Library.new{
-        store = LuaSettings:open(dir .. "/substack_library.lua"),
-        lfs = lfs,
-        docsettings = DocSettings,
-    }
+    Sync.plugin = self
     self:applyLibraryPrefs()
-    self.open_menus = {}
+    Sync.recover(self)
     -- Move v2's <home>/Substack folder out of the home folder (file browser only,
     -- never while a document is open).
     if not (self.ui and self.ui.document) then
@@ -294,10 +251,6 @@ function Substack:syncCutoff()
     return isoDaysAgo(days)
 end
 
-local SORT_LABELS = {
-    newest = _("Newest first"), oldest = _("Oldest first"),
-    shortest = _("Shortest first"), publication = _("By publication"),
-}
 
 --- Is the device nearly full? Returns true/false and the free space in MB
 -- (nil if it can't be measured, in which case downloads go ahead).
@@ -354,6 +307,10 @@ end
 function Substack:onDispatcherRegisterActions()
     Dispatcher:registerAction("substack_sync",
         { category = "none", event = "SubstackSync", title = _("Substack: sync now"), general = true })
+    Dispatcher:registerAction("substack_home",
+        { category = "none", event = "SubstackHome", title = _("Substack: open"), general = true })
+    Dispatcher:registerAction("substack_saved",
+        { category = "none", event = "SubstackSaved", title = _("Substack: saved posts"), general = true })
     Dispatcher:registerAction("substack_inbox",
         { category = "none", event = "SubstackInbox", title = _("Substack: inbox"), general = true })
     Dispatcher:registerAction("substack_next",
@@ -366,7 +323,9 @@ end
 
 function Substack:onSubstackSync() self:sync() return true end
 function Substack:onSubstackInbox() self:showLibraryList("inbox") return true end
-function Substack:onSubstackLatest() self:showLatest() return true end
+function Substack:onSubstackHome() self:showHome() return true end
+function Substack:onSubstackSaved() self:showHome("saved") return true end
+function Substack:onSubstackLatest() self:showHome("latest") return true end
 function Substack:onSubstackClose()
     local file = self.ui and self.ui.document and self.ui.document.file
     if self:isArticleFile(file) then self:closeToHome() return true end
@@ -380,9 +339,33 @@ function Substack:onSubstackNextUnread()
 end
 
 function Substack:onNetworkConnected()
-    if not self.settings:isTrue("auto_sync") or self.syncing then return end
-    if os.time() - (self.settings:readSetting("last_sync") or 0) < 3 * 3600 then return end
-    UIManager:scheduleIn(3, function() self:sync({ auto = true }) end)
+    UIManager:scheduleIn(3, Sync.autoIfDue)
+end
+
+--- On Android nothing tells KOReader that Wi-Fi came back, so also look when
+-- the app comes back to the front.
+function Substack:onResume()
+    UIManager:scheduleIn(5, Sync.autoIfDue)
+end
+
+--- The document open in the reader, or nil.
+function Substack:openFilePath()
+    return self.ui and self.ui.document and self.ui.document.file or nil
+end
+
+--- When a document closes, KOReader updates the time of the newest history
+-- entry. Our articles are taken out of the history, so that entry is another
+-- book, or there is none at all and KOReader would crash. Skip it for them.
+local function guardHistory()
+    local ok, ReadHistory = pcall(require, "readhistory")
+    if not ok or ReadHistory.substack_guarded or type(ReadHistory.updateLastBookTime) ~= "function" then return end
+    ReadHistory.substack_guarded = true
+    local update = ReadHistory.updateLastBookTime
+    ReadHistory.updateLastBookTime = function(rh, ...)
+        local newest = rh.hist and rh.hist[1]
+        if not newest or (Shared.hidden_file and newest.file ~= Shared.hidden_file) then return end
+        return update(rh, ...)
+    end
 end
 
 --- When a Substack article is opened: clear a manual "unread" flag and hook
@@ -391,6 +374,8 @@ function Substack:onReaderReady()
     local file = self.ui and self.ui.document and self.ui.document.file
     Return.pending, Return.closed = nil, false
     if not self:isArticleFile(file) then Return.to = nil end -- reading a book now
+    guardHistory()
+    Shared.hidden_file = nil
     -- Articles and digests: keep them out of KOReader's history right away
     -- (not only on close), so shelf/home-screen plugins never pick them up.
     if self:isArticleFile(file) then
@@ -438,17 +423,18 @@ end
 function Substack:originLabel(o)
     o = o or Return.to
     if not o then return nil end
+    if o.kind == "home" then
+        return ({ inbox = _("Inbox"), latest = _("Latest"), saved = _("Saved"), publications = _("Publications") })[o.tab] or _("Inbox")
+    end
     if o.kind == "archive" then return o.name or SH.displayName(o.host) end
-    if o.kind == "library" and o.group_label then return o.group_label end
     if o.kind == "person" then
         local p = self:personById(o.id)
-        return p and SH.whoLabel(p.name, p.handle) or _("People you follow")
+        return p and SH.whoLabel(p.name, p.handle) or _("Publications")
     end
     if o.kind == "library" then
-        return ({ inbox = _("Inbox"), short = _("Short reads"), archive = _("Archive"),
-                  kept = _("Kept & highlighted"), all = _("All saved articles") })[o.list] or _("Inbox")
+        return o.group_label or ({ archive = _("Archive"), kept = _("Kept & highlighted"), all = _("All saved articles") })[o.list] or _("Inbox")
     end
-    return ({ latest = _("Latest posts"), saved = _("Saved on Substack"), digests = _("Digests") })[o.kind]
+    return o.kind == "digests" and _("Digests") or nil
 end
 
 --- Shows the Bookshelf home screen plugin, if it's installed and wanted.
@@ -465,32 +451,28 @@ function Substack:showBookshelf()
     return ok
 end
 
---- Reopens the list an article came from (on top of the file browser).
+--- Reopens the list an article came from, at the same place, with the home
+-- screen underneath (so closing the list goes there).
 function Substack:reopenOrigin(o)
     if not o then return end
-    local ok, err = pcall(function()
-        if o.kind == "archive" then
-            -- Publications underneath, so Back from the list goes there.
-            self:showPublications()
-            self:showArchive(self:pubByHost(o.host) or { host = o.host, name = o.name or SH.displayName(o.host) })
-        elseif o.kind == "library" then
-            self:showLibraryList(o.list or "inbox")
-            if o.group then
-                -- The writer's list on top of the grouped Inbox, so Back goes there.
-                self:showLibraryList(o.list or "inbox", { key = o.group, label = o.group_label or "?" })
-            end
+    local ok, err = xpcall(function()
+        if o.kind == "home" then
+            self:showHome(o.tab, o.index)
+        elseif o.kind == "archive" then
+            self:showHome("publications")
+            self:showArchive(self:pubByHost(o.host) or { host = o.host, name = o.name or SH.displayName(o.host) }, o.index)
         elseif o.kind == "person" then
             local p = self:personById(o.id)
-            self:showPeople()
-            if p then self:showPerson(p) end
-        elseif o.kind == "latest" then
-            self:showLatest()
-        elseif o.kind == "saved" then
-            self:showSavedOnSubstack()
+            self:showHome("publications")
+            if p then self:showPerson(p, o.index) end
+        elseif o.kind == "library" then
+            self:showHome()
+            self:showLibraryList(o.list or "inbox", o.group and { key = o.group, label = o.group_label or "?" } or nil, o.index)
         elseif o.kind == "digests" then
-            self:showDigests()
+            self:showHome()
+            self:showDigests(o.index)
         end
-    end)
+    end, debug.traceback)
     if not ok then logger.warn("Substack: couldn't reopen list", o.kind, err) end
 end
 
@@ -607,6 +589,7 @@ end
 function Substack:hideFromHistory(file)
     if not self.settings:nilOrTrue("hide_from_history") then return end
     if not self:isArticleFile(file) then return end
+    Shared.hidden_file = file
     local prev = self:previousBook(file)
     local ok, ReadHistory = pcall(require, "readhistory")
     if ok and type(ReadHistory.hist) == "table" then
@@ -705,14 +688,19 @@ function Substack:showEndOfArticle(file)
             self:openFile(prev, false)
         end }})
     end
-    table.insert(buttons, {
-        { text = _("Inbox"), callback = function() UIManager:close(dlg) self:showLibraryList("inbox") end },
+    local origin = self:originLabel()
+    local row = {
         { text = a.kept and _("Kept ✓") or _("Keep"), callback = function()
             UIManager:close(dlg)
             self.library:setKept(file, not a.kept)
             showMsg(a.kept and _("No longer kept.") or _("Kept. It won't be auto-deleted."), 2)
         end },
-    })
+    }
+    -- "Back to Inbox" below already goes there.
+    if origin ~= _("Inbox") then
+        table.insert(row, 1, { text = _("Inbox"), callback = function() UIManager:close(dlg) self:showLibraryList("inbox") end })
+    end
+    table.insert(buttons, row)
     table.insert(buttons, {
         { text = _("Delete article"), callback = function()
             UIManager:close(dlg)
@@ -729,7 +717,7 @@ function Substack:showEndOfArticle(file)
                 end,
             })
         end },
-        { text = self:originLabel() and T(_("Back to %1"), self:originLabel()) or _("Close article"), callback = function()
+        { text = origin and T(_("Back to %1"), origin) or _("Close article"), callback = function()
             UIManager:close(dlg)
             self:closeToHome()
         end },
@@ -744,138 +732,62 @@ end
 -- Saving articles
 ---------------------------------------------------------------------------
 
-function Substack:articlePath(pub_name, post)
-    local base = SH.safeFilename((postDate(post) or "undated") .. " - " .. (str(post.title) or str(post.slug) or "post"))
-    local dir = self:getDownloadDir() .. "/" .. SH.safeFilename(pub_name, 60)
-    return dir, base, dir .. "/" .. base .. ".epub"
+
+--- Settings-dependent parts of a download. extra: tmp, part_suffix, progress.
+function Substack:newFetcher(extra)
+    extra = extra or {}
+    local handles = {}
+    for _i, p in ipairs(self.publications) do handles[p.host] = p.handle end
+    return Fetch.new{
+        net = self.net, dir = self:getDownloadDir(),
+        tmp = extra.tmp or (DataStorage:getDataDir() .. "/cache/substack-tmp"),
+        image_width = self:imageWidth(), comments = self.settings:readSetting("comments") or 0,
+        logged_in = self:isLoggedIn(), handles = handles,
+        part_suffix = extra.part_suffix, progress = extra.progress,
+    }
+end
+
+--- Pixel width images are downloaded at, or nil for no images. "Standard"
+-- follows the screen: 900 on a 6-7" reader, up to 1456 on a 10" one.
+function Substack:imageWidth()
+    local quality = self.settings:readSetting("image_quality") or "standard"
+    if quality == "standard" then
+        local Screen = Device.screen
+        local short_side = math.min(Screen:getWidth(), Screen:getHeight())
+        return math.max(900, math.min(1456, math.floor(short_side * 0.8)))
+    end
+    return IMAGE_WIDTH[quality]
 end
 
 --- Returns saved?, path (EPUB, or a legacy HTML file from version 1).
 function Substack:isSaved(pub_name, post)
-    local dir, base, path = self:articlePath(pub_name, post)
-    if lfs.attributes(path, "mode") == "file" then return true, path end
-    local legacy = dir .. "/" .. base .. ".html"
-    if lfs.attributes(legacy, "mode") == "file" then return true, legacy end
-    return false, path
+    return Fetch.isSaved({ dir = self:getDownloadDir(), articlePath = Fetch.articlePath }, pub_name, post)
 end
 
---- Downloads one image into tmp_dir; returns file name or nil.
-function Substack:fetchImage(src, tmp_dir, name, width)
-    local url = SH.cdnUrl(src, width)
-    local ext = url:find("f_jpg") and "jpg" or ((src:match("%.(%a%a%a%a?)$") or "jpg"):lower())
-    if ext == "jpeg" then ext = "jpg" end
-    local fname = name .. "." .. ext
-    if self.net:get(url, tmp_dir .. "/" .. fname, false) then return fname end
-    os.remove(tmp_dir .. "/" .. fname)
-    return nil
-end
 
---- Builds the EPUB for a full post. Must run inside Trapper. Returns path or nil, err.
-function Substack:saveArticle(host, pub_name, post)
-    local dir, base, path = self:articlePath(pub_name, post)
-    local ok, err = mkdirp(dir)
-    if not ok then return nil, T(_("Cannot create folder %1: %2"), dir, tostring(err)) end
-    local tmp = DataStorage:getDataDir() .. "/cache/substack-tmp"
-    mkdirp(tmp)
-    for f in lfs.dir(tmp) do if f ~= "." and f ~= ".." then os.remove(tmp .. "/" .. f) end end
 
-    local body = str(post.body_html)
-    if not body and str(post.truncated_body_text) then
-        body = "<p>" .. SH.escape(post.truncated_body_text) .. "</p>"
-    end
-    body = SH.cleanBody(body or "")
-
-    local quality = self.settings:readSetting("image_quality") or "standard"
-    local width = IMAGE_WIDTH[quality]
-    local map, images, cover = {}, {}, nil
-    if width then
-        local list = SH.collectImages(body)
-        for i, src in ipairs(list) do
-            if not Trapper:info(T(_("Downloading images… %1 / %2\n\nTap to skip the rest."), i, #list)) then break end
-            local fname = self:fetchImage(src, tmp, string.format("img%03d", i), width)
-            if fname then
-                map[src] = "images/" .. fname
-                images[#images + 1] = { name = fname, path = tmp .. "/" .. fname }
-            end
-        end
-        if str(post.cover_image) then
-            local fname = self:fetchImage(post.cover_image, tmp, "cover", 600)
-            if fname then cover = { name = fname, path = tmp .. "/" .. fname } end
-        end
-    end
-    body = SH.toXhtml(SH.rewriteImages(body, map))
-
-    local comments_xhtml
-    local n_comments = self.settings:readSetting("comments") or 0
-    if n_comments > 0 and post.id then
-        Trapper:info(_("Downloading comments…"))
-        local list, cerr = self.net:comments(host, post.id)
-        -- No Comments chapter at all when there are none (or Substack refused).
-        if list then
-            comments_xhtml = SH.renderComments(list, n_comments)
-        else
-            logger.warn("Substack: comments not added", host, post.id, cerr)
-        end
-    end
-
-    local paid = isPaid(post)
-    local followed = self:pubByHost(host)
-    local handle = SH.postHandle(post) or (followed and followed.handle) or nil
-    local meta = {
-        title = str(post.title) or str(post.slug) or "Untitled",
-        subtitle = str(post.subtitle),
-        author = postAuthor(post),
-        publication = pub_name,
-        date = postDate(post),
-        url = str(post.canonical_url),
-        words = tonumber(post.wordcount) or SH.countWords(body),
-        id = post.id,
-        paywalled = paid and not self:isLoggedIn(),
-    }
-    local built, berr = Epub.buildArticle(path, {
-        title = meta.title, subtitle = meta.subtitle, author = meta.author, publication = pub_name,
-        date = meta.date, url = meta.url, words = meta.words, id = meta.id, paywalled = meta.paywalled,
-        body = body, images = images, cover = cover, comments = comments_xhtml,
-    })
-    for f in lfs.dir(tmp) do if f ~= "." and f ~= ".." then os.remove(tmp .. "/" .. f) end end
-    if not built then return nil, T(_("Could not write the article: %1"), tostring(berr)) end
-
-    self.library:add{
-        path = path, title = meta.title, subtitle = meta.subtitle, author = meta.author,
-        publication = pub_name, host = host, slug = str(post.slug), id = post.id,
-        date = meta.date, url = meta.url, words = meta.words, paid = paid or nil,
-        handle = handle,
-    }
-    -- A re-download whose title changed lands in a new file: drop the old copy.
-    self.library:removeOlderCopies(path)
-    return path
-end
-
---- Fetches (if needed) and saves a post. Must run inside Trapper.
+--- Fetches (if needed) and saves a post, showing progress. Must run inside
+-- Trapper. Returns its path, or nil, err.
 function Substack:downloadPost(host, pub_name, stub)
-    local post = stub
-    if not str(stub.body_html) then
-        local err
-        post, err = self.net:fetchPost(host, stub.slug)
-        if not post then return nil, Net.friendly(err) end
-    end
-    return self:saveArticle(host, pub_name, post)
+    local fetcher = self:newFetcher{ progress = function(stage, i, n)
+        if stage == "images" then
+            return Trapper:info(T(_("Downloading images… %1 / %2\n\nTap to skip the rest."), i, n))
+        end
+        return Trapper:info(_("Downloading comments…"))
+    end }
+    local meta, err = fetcher:downloadPost(host, pub_name, stub)
+    if not meta then return nil, err end
+    self.library:add(meta)
+    -- A re-download whose title changed lands in a new file: drop the old copy.
+    self.library:removeOlderCopies(meta.path, self:openFilePath())
+    return meta.path
 end
 
-function Substack:closeMenus()
-    for _i, m in ipairs(self.open_menus) do UIManager:close(m) end
-    self.open_menus = {}
-end
 
-function Substack:refreshMenus()
-    for _i, m in ipairs(self.open_menus) do
-        if m.rebuild then m:switchItemTable(m.rebuild_title and m.rebuild_title() or nil, m.rebuild(), -1) end
-    end
-end
 
---- origin: where the article was opened from ({ kind = "archive" | "library"
--- | "latest" | "saved" | "digests", ... }), false to forget any origin (e.g.
--- opening a book), or nil to keep the current one (e.g. "Read next").
+--- origin: where the article was opened from ({ kind = "home" | "archive" |
+-- "person" | "library" | "digests", index = item, ... }), false to forget any
+-- origin (e.g. opening a book), or nil to keep the current one (e.g. "Read next").
 function Substack:openFile(path, origin)
     if origin ~= nil then Return.to = origin or nil end
     self:closeMenus()
@@ -945,7 +857,7 @@ function Substack:cachePosts(host, posts, no_flush)
     for _i, p in ipairs(posts) do
         if type(p) == "table" and str(p.slug) and not by_slug[p.slug] then
             by_slug[p.slug] = true
-            list[#list + 1] = slimPost(p)
+            list[#list + 1] = Fetch.slimPost(p)
         end
     end
     for _i, p in ipairs(c.posts or {}) do
@@ -981,282 +893,14 @@ function Substack:cached(host)
     return self.cache:readSetting(host)
 end
 
----------------------------------------------------------------------------
--- Sync
----------------------------------------------------------------------------
-
+--- Syncs in the background (see substack_sync.lua).
 function Substack:sync(opts)
-    opts = opts or {}
-    if self.syncing then return end
     if #self.publications == 0 and not self:isLoggedIn() then
-        showMsg(_("Follow a publication or sign in first (Substack → Publications / Account)."))
+        self:getStarted()
         return
     end
-    -- Remember whether Wi-Fi was already on, so a sync that switched it on can
-    -- switch it off again afterwards (saves battery).
-    local wifi_was_on = true
-    pcall(function() wifi_was_on = NetworkMgr:isWifiOn() and true or false end)
-    self:online(function()
-        if self.syncing then return end
-        self.syncing = true
-        local per_pub = self.settings:readSetting("per_pub") or 3
-        local saved_count, failed, cancelled = 0, {}, false
-        local session_expired = false
-        local low_space = nil -- free MB when downloads stopped for lack of space
-        local skipped_by_cap = 0
-        local function step(text)
-            if not Trapper:info(text .. "\n\n" .. _("Tap to stop.")) then cancelled = true end
-            return not cancelled
-        end
-        -- Phase 1: check every publication and collect its newest posts
-        -- (up to per_pub each). Nothing is downloaded yet.
-        local skip_podcasts = (self.settings:readSetting("podcasts") or "skip") == "skip"
-        local pool, in_pool = {}, {}
-        local function addToPool(pub, post)
-            local key = pub.host .. "|" .. tostring(post.slug)
-            if in_pool[key] then return false end
-            in_pool[key] = true
-            pool[#pool + 1] = { pub = pub, post = post }
-            return true
-        end
-        -- Only posts from the sync window (Settings → Download posts from the
-        -- last…) are fetched; older ones stay browsable but never take up space.
-        local cutoff = self:syncCutoff()
-        for i, pub in ipairs(self.publications) do
-            if not step(T(_("Checking %1 (%2 / %3)…"), pubLabel(pub), i, #self.publications)) then break end
-            local posts, err = self.net:archive(pub.host, 0, math.max(per_pub, 12))
-            if posts then
-                self:cachePosts(pub.host, posts, true) -- written once, after the loop
-                -- Added by address, so only the subdomain is known: look up the real name once.
-                if not pub.name_checked and pub.name == SH.displayName(pub.host) then
-                    pub.name_checked = true
-                    local real = self.net:publicationName(pub.host)
-                    if real then pub.name = real end
-                end
-                local since = pub.last_seen or ""
-                if cutoff > since then since = cutoff end
-                local newest = pub.last_seen
-                local candidates = {}
-                for _i, p in ipairs(posts) do
-                    local d = str(p.post_date) or ""
-                    local is_podcast = p.type == "podcast"
-                    if d > since and not (skip_podcasts and is_podcast) then candidates[#candidates + 1] = p end
-                    if not newest or d > newest then newest = d end
-                end
-                if pub.auto ~= false and not pub.muted then
-                    for j = 1, math.min(per_pub, #candidates) do
-                        if not self:isSaved(pub.name, candidates[j]) then
-                            addToPool(pub, candidates[j])
-                        end
-                    end
-                end
-                pub.last_seen = newest
-            else
-                failed[#failed + 1] = pub.name
-                logger.warn("Substack: sync failed for", pub.host, err)
-            end
-            if cancelled then break end
-        end
-
-        -- People you follow who have no publication of their own: their newest
-        -- posts, wherever they were published.
-        if not cancelled and #self.people > 0 then
-            for i, person in ipairs(self.people) do
-                local who = SH.whoLabel(person.name, person.handle)
-                if not step(T(_("Checking %1 (%2 / %3)…"), who, i, #self.people)) then break end
-                if not person.muted and person.auto ~= false then
-                    local feed, err = self.net:profileFeed(person.id)
-                    if feed then
-                        if feed.person then
-                            person.name = feed.person.name or person.name
-                            person.handle = feed.person.handle or person.handle
-                        end
-                        local since = person.last_seen or ""
-                        if cutoff > since then since = cutoff end
-                        local newest, n = person.last_seen, 0
-                        for _j, e in ipairs(feed.posts) do
-                            local d = str(e.post.post_date) or ""
-                            if not newest or d > newest then newest = d end
-                            local is_podcast = e.post.type == "podcast"
-                            if n < per_pub and d > since and not (skip_podcasts and is_podcast) then
-                                local followed = self:pubByHost(e.host)
-                                local pub = {
-                                    host = e.host,
-                                    name = followed and followed.name or e.pub_name or SH.displayName(e.host),
-                                    handle = person.handle,
-                                }
-                                if not (followed and followed.muted) and not self:isSaved(pub.name, e.post)
-                                        and addToPool(pub, e.post) then
-                                    n = n + 1
-                                end
-                            end
-                        end
-                        person.last_seen = newest
-                    else
-                        failed[#failed + 1] = who
-                        if tostring(err):find("HTTP 40[13]") then session_expired = true end
-                        logger.warn("Substack: sync failed for person", person.id, err)
-                    end
-                end
-                if cancelled then break end
-            end
-        end
-        self.cache:flush()
-        self:saveSettings()
-
-        -- Phase 2: download the newest posts across all publications, up to
-        -- the per-sync limit, so following many publications never floods the
-        -- Inbox. The rest stay browsable under Publications.
-        local max_new = self.settings:readSetting("max_per_sync") or 20
-        table.sort(pool, function(a, b) return (str(a.post.post_date) or "") > (str(b.post.post_date) or "") end)
-        skipped_by_cap = math.max(0, #pool - max_new)
-        for j = 1, math.min(max_new, #pool) do
-            if cancelled then break end
-            local low, free = self:lowOnSpace()
-            if low then
-                low_space = free
-                break
-            end
-            local e = pool[j]
-            if not step(T(_("Downloading %1 / %2 from %3:\n%4"), j, math.min(max_new, #pool), pubLabel(e.pub), str(e.post.title) or "")) then break end
-            if self:downloadPost(e.pub.host, e.pub.name, e.post) then saved_count = saved_count + 1 end
-        end
-
-        if not cancelled and self:isLoggedIn() and self.settings:nilOrTrue("sync_saved") then
-            if step(_("Checking posts you saved in the Substack app…")) then
-                local saved, serr = self.net:savedPosts(20)
-                if not saved and tostring(serr):find("HTTP 40[13]") then
-                    session_expired = true
-                end
-                local n = 0
-                for _i, s in ipairs(saved or {}) do
-                    local pub = self:pubByHost(s.host)
-                    local name = pub and pub.name
-                        or (type(s.post.publication) == "table" and str(s.post.publication.name))
-                        or SH.displayName(s.host)
-                    local stub = s.post
-                    stub.slug = stub.slug or s.slug
-                    if n < 10 and not low_space and not self:isSaved(name, stub) then
-                        local low, free = self:lowOnSpace()
-                        if low then low_space = free break end
-                        if not step(T(_("Downloading saved post:\n%1"), str(stub.title) or s.slug)) then break end
-                        if self:downloadPost(s.host, name, stub) then
-                            saved_count = saved_count + 1
-                            n = n + 1
-                        end
-                    end
-                    if low_space then break end
-                end
-            end
-        end
-
-        local weekly_path
-        if not cancelled then
-            local okw, res = pcall(self.maybeWeeklyDigest, self)
-            if okw then weekly_path = res else logger.warn("Substack: weekly digest failed", res) end
-        end
-
-        -- Default: finished articles go after 30 days (kept/highlighted never do).
-        local deleted = self.library:cleanup(self.settings:readSetting("cleanup_days") or 30)
-        self.settings:saveSetting("last_sync", os.time())
-        self.settings:flush()
-        Trapper:clear()
-        self.syncing = false
-        if not wifi_was_on and self.settings:nilOrTrue("wifi_off_after_sync") then
-            UIManager:scheduleIn(2, function()
-                pcall(function() NetworkMgr:turnOffWifi() end)
-            end)
-        end
-        self:refreshMenus()
-
-        local msg = saved_count > 0 and T(_("%1 new article(s) in your Inbox."), saved_count) or _("No new articles.")
-        if deleted > 0 then msg = msg .. "\n" .. T(_("Cleaned up %1 finished article(s)."), deleted) end
-        if #failed > 0 then msg = msg .. "\n" .. T(_("Couldn't reach: %1"), table.concat(failed, ", ")) end
-        if cancelled then msg = _("Sync stopped.") .. "\n" .. msg end
-        if skipped_by_cap > 0 then
-            msg = msg .. "\n" .. T(_("%1 more new post(s) left out to keep your Inbox manageable. Browse them under Publications."), skipped_by_cap)
-        end
-        if low_space then
-            msg = msg .. "\n\n" .. T(_("Downloads stopped: only %1 MB free on the device. Delete finished articles (Library → Delete finished articles now) or some books."), low_space)
-        end
-        if weekly_path then
-            msg = msg .. "\n" .. _("Your weekly digest is ready (Library → Digests).")
-        end
-        if session_expired then
-            msg = msg .. "\n\n" .. _("Your Substack sign-in has expired, so posts from people you follow and posts saved in the Substack app were skipped. Sign in again under Account.")
-        end
-        if opts.auto and saved_count == 0 and #failed == 0 then
-            showMsg(msg, 2)
-        elseif saved_count > 0 and not opts.auto then
-            UIManager:show(ConfirmBox:new{
-                text = msg, ok_text = _("Open Inbox"), cancel_text = _("Close"),
-                ok_callback = function() self:showLibraryList("inbox") end,
-            })
-        else
-            showMsg(msg, opts.auto and 4 or nil)
-        end
-    end)
-end
-
----------------------------------------------------------------------------
--- Menus (generic)
----------------------------------------------------------------------------
-
---- items may be a table or a function returning one (then the menu can refresh itself).
-function Substack:newMenu(title, items, title_func)
-    local rebuild = type(items) == "function" and items or nil
-    local menu
-    menu = Menu:new{
-        title = title_func and title_func() or title,
-        item_table = rebuild and rebuild() or items,
-        rebuild = rebuild,
-        rebuild_title = title_func,
-        covers_fullscreen = true,
-        is_borderless = true,
-        is_popout = false,
-        onMenuChoice = function(_m, item)
-            -- KOReader closes a Menu after any item is chosen. Items like
-            -- Refresh / Load older posts update this list in place, so mark
-            -- them keep_open and swallow that one automatic close.
-            if item.keep_open then menu._keep_open_once = true end
-            if item.action then item.action() end
-            return true
-        end,
-        onMenuHold = function(_m, item)
-            if item.hold_action then item.hold_action() end
-            return true
-        end,
-        close_callback = function()
-            if menu._keep_open_once then
-                menu._keep_open_once = nil
-                return
-            end
-            UIManager:close(menu)
-            for i, m in ipairs(self.open_menus) do
-                if m == menu then table.remove(self.open_menus, i) break end
-            end
-        end,
-    }
-    table.insert(self.open_menus, menu)
-    UIManager:show(menu)
-    return menu
-end
-
-local function buttonDialog(title, rows)
-    local dlg
-    local buttons = {}
-    for _i, row in ipairs(rows) do
-        local r = {}
-        for _j, b in ipairs(row) do
-            r[#r + 1] = { text = b[1], callback = function()
-                UIManager:close(dlg)
-                b[2]()
-            end }
-        end
-        buttons[#buttons + 1] = r
-    end
-    dlg = ButtonDialog:new{ title = title, buttons = buttons }
-    UIManager:show(dlg)
+    if Sync.isRunning() then Sync.confirmStop() return end
+    Sync.start(opts)
 end
 
 function Substack:followPub(host, name, on_done)
@@ -1272,499 +916,7 @@ function Substack:followPub(host, name, on_done)
     self:refreshMenus()
 end
 
----------------------------------------------------------------------------
--- Post lists (publication archive, latest, saved, previews)
----------------------------------------------------------------------------
 
-function Substack:postItem(entry)
-    local post, pub = entry.post, entry.pub
-    local prefix = ""
-    if isPaid(post) then prefix = "[paid] " end
-    if post.type == "podcast" then prefix = prefix .. "[audio] " end
-    local text = prefix .. (str(post.title) or str(post.slug) or "?")
-    if entry.show_pub then text = text .. "  — " .. SH.whoLabel(pub.name, pub.handle or SH.postHandle(post)) end
-    local saved = self:isSaved(pub.name, post)
-    local rt = SH.readingTime(post.wordcount)
-    local mandatory = (saved and "✓ " or "") .. (postDate(post) or "")
-    if rt and not saved then mandatory = rt .. " · " .. mandatory end
-    return {
-        text = text,
-        mandatory = mandatory,
-        action = function() self:openPost(pub.host, pub.name, post, false, true, entry.origin) end,
-        hold_action = function()
-            local rows = { { { _("Read now"), function() self:openPost(pub.host, pub.name, post, false, true, entry.origin) end } } }
-            if saved then
-                table.insert(rows, { { _("Re-download"), function() self:openPost(pub.host, pub.name, post, true, false) end } })
-            else
-                table.insert(rows, { { _("Save for later"), function() self:openPost(pub.host, pub.name, post, false, false) end } })
-            end
-            if not self:pubByHost(pub.host) then
-                table.insert(rows, { { T(_("Follow %1"), pub.name), function() self:followPub(pub.host, pub.name) end } })
-            end
-            local subtitle = str(post.subtitle)
-            buttonDialog((str(post.title) or "") .. (subtitle and ("\n\n" .. subtitle) or ""), rows)
-        end,
-    }
-end
-
---- Generic list. state = { entries, title, refresh = fn|nil, load_more = fn|nil, has_more, extra_top = {items} }
-function Substack:showPostList(state)
-    local menu
-    local function build()
-        local items = {}
-        for _i, it in ipairs(state.extra_top or {}) do items[#items + 1] = it end
-        if state.refresh then
-            items[#items + 1] = {
-                text = state.updated and T(_("Refresh (updated %1)"), ago(state.updated)) or _("Refresh"),
-                keep_open = true,
-                action = function() state.refresh(menu) end,
-            }
-        end
-        if #state.entries > 0 then
-            items[#items + 1] = { text = _("Save all in this list for offline…"), keep_open = true, action = function() self:saveAll(state.entries) end }
-        end
-        for _i, e in ipairs(state.entries) do
-            e.origin = state.origin
-            items[#items + 1] = self:postItem(e)
-        end
-        if state.has_more and state.load_more then
-            items[#items + 1] = { text = _("Load older posts…"), keep_open = true, action = function() state.load_more(menu) end }
-        end
-        if #state.entries == 0 then items[#items + 1] = { text = _("No posts.") } end
-        return items
-    end
-    state.rebuild = build
-    menu = self:newMenu(state.title, build)
-    return menu
-end
-
-function Substack:showArchive(pub)
-    local function entriesFrom(posts)
-        local list = {}
-        for _i, p in ipairs(posts) do list[#list + 1] = { post = p, pub = pub } end
-        return list
-    end
-    local state = { title = pub.name, entries = {}, has_more = true,
-                    origin = { kind = "archive", host = pub.host, name = pub.name } }
-    local function fetchInner(menu, offset)
-        Trapper:info(T(_("Loading %1…"), pub.name))
-        local posts, err_or_feed = self.net:archive(pub.host, offset, PAGE_SIZE)
-        Trapper:clear()
-        if not posts then
-            showMsg(T(offset > 0 and _("Could not load older posts from %1:\n%2") or _("Could not load %1:\n%2"),
-                pub.name, Net.friendly(err_or_feed)))
-            return
-        end
-        if offset == 0 and #posts == 0 then
-            showMsg(T(_("%1 has no posts yet."), pub.name))
-            return
-        end
-        local from_feed = err_or_feed == true
-        local c = self:cachePosts(pub.host, posts)
-        if offset == 0 then
-            c.from_feed = from_feed
-            self.cache:saveSetting(pub.host, c)
-            self.cache:flush()
-            state.entries = entriesFrom(c.posts)
-            state.updated = c.fetched
-            state.has_more = true -- older posts can come from the 50-post page or the sitemap
-        else
-            local seen = {}
-            for _i, e in ipairs(state.entries) do
-                if e.post.slug then seen[e.post.slug] = true end
-            end
-            local function addNew(list)
-                local n = 0
-                for _i, p in ipairs(list or {}) do
-                    if str(p.slug) and not seen[p.slug] then
-                        seen[p.slug] = true
-                        local slim = slimPost(p)
-                        slim.from_sitemap = p.from_sitemap
-                        state.entries[#state.entries + 1] = { post = slim, pub = pub }
-                        n = n + 1
-                    end
-                end
-                return n
-            end
-            local added = addNew(posts)
-            if added > 0 and err_or_feed ~= "no_offset" then
-                -- Paging still works for this publication.
-                state.has_more = #posts >= PAGE_SIZE
-            elseif added > 0 then
-                -- Got the 50-post page; the sitemap is the next (and last) step.
-                state.has_more = true
-                state.used_big_page = true
-            else
-                -- Nothing new from the API: use the sitemap, which lists every post.
-                Trapper:info(T(_("Loading the full post list for %1…"), pub.name))
-                local all, serr = self.net:sitemapPosts(pub.host)
-                Trapper:clear()
-                added = addNew(all)
-                state.has_more = false
-                if added == 0 then
-                    if menu then menu:switchItemTable(nil, state.rebuild(), -1) end
-                    if all then
-                        showMsg(T(_("No older posts from %1."), pub.name), 3)
-                    else
-                        showMsg(T(_("Could not load older posts from %1:\n%2"), pub.name, Net.friendly(serr)))
-                    end
-                    return
-                end
-            end
-            -- Keep the list in date order after merging.
-            table.sort(state.entries, function(a, b)
-                return (a.post.post_date or "") > (b.post.post_date or "")
-            end)
-        end
-        if menu then
-            menu:switchItemTable(nil, state.rebuild(), offset == 0 and 1 or -1)
-        else
-            self:showPostList(state)
-        end
-    end
-    local function fetch(menu, offset)
-        self:online(function()
-            -- An error here would otherwise take the whole list (or KOReader) down silently.
-            local ok, e = pcall(fetchInner, menu, offset)
-            if not ok then
-                Trapper:clear()
-                logger.err("Substack: loading posts failed", pub.host, offset, e)
-                showMsg(T(_("Something went wrong loading %1:\n%2"), pub.name, tostring(e)))
-            end
-        end)
-    end
-    state.refresh = function(menu) fetch(menu, 0) end
-    state.load_more = function(menu) fetch(menu, #state.entries) end
-    if not self:pubByHost(pub.host) then
-        state.extra_top = { { text = T(_("+ Follow %1"), pub.name), keep_open = true, action = function() self:followPub(pub.host, pub.name) end } }
-    end
-    local c = self:cached(pub.host)
-    if c and c.posts and #c.posts > 0 then
-        state.entries = entriesFrom(c.posts)
-        state.updated = c.fetched
-        state.has_more = true -- older posts come from the 50-post page or the sitemap
-        self:showPostList(state)
-    else
-        fetch(nil, 0)
-    end
-end
-
-function Substack:showLatest()
-    if #self.publications == 0 then
-        showMsg(_("Follow a publication first (Substack → Publications)."))
-        return
-    end
-    local state = { title = _("Latest posts"), entries = {}, origin = { kind = "latest" } }
-    local function fromCache()
-        local list, oldest = {}, nil
-        for _i, pub in ipairs(self.publications) do
-            local c = (not pub.muted) and self:cached(pub.host)
-            if c then
-                if not oldest or c.fetched < oldest then oldest = c.fetched end
-                for j = 1, math.min(10, #(c.posts or {})) do
-                    list[#list + 1] = { post = c.posts[j], pub = pub, show_pub = true }
-                end
-            end
-        end
-        table.sort(list, function(a, b) return (a.post.post_date or "") > (b.post.post_date or "") end)
-        state.entries = list
-        state.updated = oldest
-        return #list > 0
-    end
-    local function fetchAll(menu)
-        self:online(function()
-            local failed = {}
-            for i, pub in ipairs(self.publications) do
-                if not pub.muted then
-                    if not Trapper:info(T(_("Loading %1 (%2 / %3)…"), pub.name, i, #self.publications)) then break end
-                    local posts = self.net:archive(pub.host, 0, 10)
-                    if posts then self:cachePosts(pub.host, posts) else failed[#failed + 1] = pub.name end
-                end
-            end
-            Trapper:clear()
-            fromCache()
-            if menu then menu:switchItemTable(nil, state.rebuild(), 1) else self:showPostList(state) end
-            if #failed > 0 then showMsg(T(_("Couldn't load: %1"), table.concat(failed, ", "))) end
-        end)
-    end
-    state.refresh = fetchAll
-    if fromCache() then self:showPostList(state) else fetchAll(nil) end
-end
-
-function Substack:showSavedOnSubstack()
-    if not self:isLoggedIn() then
-        showMsg(_("Sign in first (Substack → Account). Then posts you bookmark in the Substack app on your phone show up here."))
-        return
-    end
-    self:online(function()
-        Trapper:info(_("Loading your saved posts…"))
-        local saved, err = self.net:savedPosts(30)
-        Trapper:clear()
-        if not saved then
-            showMsg(T(_("Could not load saved posts:\n%1\n\n(This uses an unofficial Substack feature that may change.)"), Net.friendly(err)))
-            return
-        end
-        local entries = {}
-        for _i, s in ipairs(saved) do
-            local pub = self:pubByHost(s.host)
-            local name = pub and pub.name
-                or (type(s.post.publication) == "table" and str(s.post.publication.name))
-                or SH.displayName(s.host)
-            local p = s.post
-            p.slug = p.slug or s.slug
-            entries[#entries + 1] = { post = p, pub = { host = s.host, name = name }, show_pub = true }
-        end
-        self:showPostList({ title = _("Saved on Substack"), entries = entries, origin = { kind = "saved" } })
-    end)
-end
-
----------------------------------------------------------------------------
--- Library views (Inbox / Archive / Kept / All)
----------------------------------------------------------------------------
-
---- nested = true: shown indented under its writer's heading in the grouped Inbox.
-function Substack:libraryItem(e, kind, group, nested)
-    local a = e.meta
-    local origin = { kind = "library", list = kind, group = group and group.key, group_label = group and group.label }
-    local rt = SH.readingTime(a.words)
-    local state
-    if e.status == "reading" then
-        state = string.format("%d%%", math.floor((e.percent or 0) * 100))
-    elseif e.status == "finished" then
-        state = "✓"
-    else
-        state = _("new")
-    end
-    if a.kept then state = "★ " .. state end
-    return {
-        -- Inside one writer's list the name is in the title already.
-        text = (nested and "      " or "") .. (a.title or "?")
-            .. ((not group and not nested and (a.publication or a.handle))
-                and ("  — " .. SH.whoLabel(a.publication, self.library:handleOf(a))) or ""),
-        mandatory = state .. (rt and (" · " .. rt) or ""),
-        action = function() self:openFile(e.path, origin) end,
-        hold_action = function()
-            local rows = { { { _("Read"), function() self:openFile(e.path, origin) end } } }
-            if e.status == "finished" then
-                table.insert(rows, { { _("Mark as unread"), function()
-                    self.library:setOverride(e.path, "unread")
-                    self:setKOStatus(e.path, nil)
-                    self:refreshMenus()
-                end } })
-            else
-                table.insert(rows, { { _("Mark as finished"), function()
-                    self.library:setOverride(e.path, "finished")
-                    self:setKOStatus(e.path, "complete")
-                    self:refreshMenus()
-                end } })
-            end
-            if a.host and a.slug then
-                -- Fetch the post again (e.g. after changing the image or comments setting).
-                table.insert(rows, { { _("Re-download"), function()
-                    local open_file = self.ui and self.ui.document and self.ui.document.file
-                    if open_file == e.path then
-                        showMsg(_("Close this article first, then re-download it from the Inbox."))
-                        return
-                    end
-                    self:online(function()
-                        Trapper:info(T(_("Re-downloading “%1”…"), a.title or a.slug))
-                        local saved, err = self:downloadPost(a.host, a.publication or SH.displayName(a.host), { slug = a.slug })
-                        Trapper:clear()
-                        if saved then
-                            self:refreshMenus()
-                            showMsg(_("Re-downloaded."), 2)
-                        else
-                            showMsg(T(_("Could not re-download:\n%1"), tostring(err)))
-                        end
-                    end)
-                end } })
-            end
-            table.insert(rows, { { a.kept and _("Don't keep") or _("Keep (never auto-delete)"), function()
-                self.library:setKept(e.path, not a.kept)
-                self:refreshMenus()
-            end } })
-            if a.host and not self:pubByHost(a.host) then
-                table.insert(rows, { { T(_("Follow %1"), a.publication or a.host), function()
-                    self:followPub(a.host, a.publication)
-                end } })
-            end
-            table.insert(rows, { { _("Delete"), function()
-                UIManager:show(ConfirmBox:new{
-                    text = T(_("Delete “%1”?"), a.title or ""),
-                    ok_text = _("Delete"),
-                    ok_callback = function()
-                        self.library:delete(e.path)
-                        self:refreshMenus()
-                    end,
-                })
-            end } })
-            buttonDialog(a.title or "", rows)
-        end,
-    }
-end
-
-local LIST_TITLES = {
-    inbox = _("Inbox"), archive = _("Archive (finished)"), kept = _("Kept & highlighted"), all = _("All saved articles"),
-    short = _("Short reads"),
-}
-
---- kind: "inbox" | "short" | "archive" | "kept" | "all".
--- group (optional): { key, label } to show only one writer's articles.
-function Substack:showLibraryList(kind, group)
-    self:scanLibrary()
-    local function title()
-        if group then
-            return T(_("%1 (%2)"), group.label, #self.library:list(kind, group.key))
-        end
-        if kind == "inbox" then return T(_("Inbox (%1 unread)"), self.library:unreadCount()) end
-        if kind == "short" then
-            return T(_("Short reads (up to %1 min)"), self.settings:readSetting("short_minutes") or 5)
-        end
-        return LIST_TITLES[kind]
-    end
-    local grouped = function()
-        return not group and (kind == "inbox" or kind == "all") and self.settings:nilOrTrue("group_by_writer")
-    end
-    self:newMenu(nil, function()
-        self:applyLibraryPrefs()
-        local items = {}
-        if (kind == "inbox" or kind == "short") and not group then
-            -- Sort order (shared by Inbox and Short reads).
-            items[#items + 1] = {
-                text = T(_("Sort: %1"), SORT_LABELS[self.settings:readSetting("inbox_sort") or "newest"]),
-                keep_open = true,
-                action = function()
-                    local rows = {}
-                    for _i, key in ipairs({ "newest", "oldest", "shortest", "publication" }) do
-                        rows[#rows + 1] = { { SORT_LABELS[key], function()
-                            self.settings:saveSetting("inbox_sort", key)
-                            self.settings:flush()
-                            self:applyLibraryPrefs()
-                            self:refreshMenus()
-                        end } }
-                    end
-                    buttonDialog(_("Sort articles"), rows)
-                end,
-            }
-        end
-        if (kind == "inbox" or kind == "all") and not group then
-            items[#items + 1] = {
-                text = grouped() and _("Grouped by writer (tap for one list)") or _("One list (tap to group by writer)"),
-                keep_open = true,
-                action = function()
-                    self.settings:saveSetting("group_by_writer", not self.settings:nilOrTrue("group_by_writer"))
-                    self.settings:flush()
-                    self:refreshMenus()
-                end,
-            }
-        end
-        if kind == "inbox" and not group then
-            local short_n = #self.library:list("short")
-            if short_n > 0 then
-                items[#items + 1] = {
-                    text = T(_("Short reads (up to %1 min): %2"), self.settings:readSetting("short_minutes") or 5, short_n),
-                    keep_open = true,
-                    action = function() self:showLibraryList("short") end,
-                }
-            end
-            items[#items + 1] = {
-                text = T(_("Sync now (last: %1)"), ago(self.settings:readSetting("last_sync"))),
-                keep_open = true, -- the Inbox refreshes itself when the sync finishes
-                action = function() self:sync() end,
-            }
-        end
-        if (kind == "inbox" or (group and kind ~= "archive")) and self.library:unreadCount() > 0 then
-            local gkey = group and group.key
-            items[#items + 1] = {
-                text = group and _("Mark all from this writer as finished…") or _("Mark all as finished…"),
-                keep_open = true,
-                action = function()
-                    local todo = {}
-                    for _i, e in ipairs(self.library:list(kind, gkey)) do
-                        if e.status ~= "finished" then todo[#todo + 1] = e end
-                    end
-                    UIManager:show(ConfirmBox:new{
-                        text = T(_("Mark %1 article(s) as finished, including ones you've started? They move to the Archive."), #todo),
-                        ok_text = _("Mark finished"),
-                        ok_callback = function()
-                            for _i, e in ipairs(todo) do
-                                self.library:setOverride(e.path, "finished", true)
-                                self:setKOStatus(e.path, "complete")
-                            end
-                            self:refreshMenus()
-                        end,
-                    })
-                end,
-            }
-        end
-        local count
-        if grouped() then
-            -- Each writer is a heading with their articles listed underneath.
-            -- Tap a heading to fold it away (▸) or open it again (▾).
-            local groups = self.library:groups(kind)
-            count = #groups
-            local collapsed = self.settings:readSetting("collapsed_writers") or {}
-            local any_open = false
-            for _i, g in ipairs(groups) do if not collapsed[g.key] then any_open = true end end
-            if #groups > 1 then
-                items[#items + 1] = {
-                    text = any_open and _("▴ Collapse all writers") or _("▾ Expand all writers"),
-                    keep_open = true,
-                    action = function()
-                        local c = {}
-                        if any_open then for _i, g in ipairs(groups) do c[g.key] = true end end
-                        self.settings:saveSetting("collapsed_writers", c)
-                        self.settings:flush()
-                        self:refreshMenus()
-                    end,
-                }
-            end
-            for _i, g in ipairs(groups) do
-                local label = SH.whoLabel(g.meta.publication, g.handle)
-                local parts = {}
-                if g.reading > 0 then parts[#parts + 1] = T(_("%1 reading"), g.reading) end
-                if g.unread > 0 then parts[#parts + 1] = T(_("%1 new"), g.unread) end
-                if #parts == 0 then parts[1] = tostring(g.count) end
-                local folded = collapsed[g.key]
-                items[#items + 1] = {
-                    text = (folded and "▸ " or "▾ ") .. label,
-                    mandatory = table.concat(parts, " · "),
-                    bold = true,
-                    keep_open = true,
-                    action = function()
-                        local c = self.settings:readSetting("collapsed_writers") or {}
-                        c[g.key] = (not c[g.key]) or nil
-                        self.settings:saveSetting("collapsed_writers", c)
-                        self.settings:flush()
-                        self:refreshMenus()
-                    end,
-                    -- Long-press: just this writer, full screen.
-                    hold_action = function() self:showLibraryList(kind, { key = g.key, label = label }) end,
-                }
-                if not folded then
-                    for _j, e in ipairs(g.entries) do
-                        items[#items + 1] = self:libraryItem(e, kind, nil, true)
-                    end
-                end
-            end
-        else
-            local list = self.library:list(kind, group and group.key)
-            count = #list
-            for _i, e in ipairs(list) do items[#items + 1] = self:libraryItem(e, kind, group) end
-        end
-        if count == 0 then
-            local empty = {
-                inbox = _("Nothing to read. Sync, or open a publication and save some posts."),
-                archive = _("Finished articles appear here."),
-                kept = _("Articles you keep or highlight appear here."),
-                all = _("No saved articles yet."),
-                short = _("No short articles in your Inbox right now."),
-            }
-            items[#items + 1] = { text = group and _("Nothing left from this writer.") or empty[kind] }
-        end
-        return items
-    end, title)
-end
 
 ---------------------------------------------------------------------------
 -- Digest
@@ -1807,7 +959,7 @@ function Substack:createDigest(days)
         local n, err = Epub.buildDigest(path, title, items)
         Trapper:clear()
         if not n then showMsg(T(_("Could not build the digest: %1"), tostring(err))) return end
-        buttonDialog(T(_("Digest ready with %1 articles."), n), {
+        self:buttonDialog(T(_("Digest ready with %1 articles."), n), {
             { { _("Open digest & move articles to Archive"), function()
                 for _j, p in ipairs(paths) do self.library:setOverride(p, "finished", true) end
                 self:openFile(path, { kind = "digests" })
@@ -1818,9 +970,9 @@ function Substack:createDigest(days)
     end)
 end
 
---- Weekly digest, built during sync (already inside Trapper). Runs on the
--- first sync on a Monday, or if a week has passed. Returns the path or nil.
-function Substack:maybeWeeklyDigest()
+--- What goes into the weekly digest, if one is due: on the first sync on a
+-- Monday, or if a week has passed. Returns items, title, path, or nil.
+function Substack:weeklyDigestDue()
     if not self.settings:isTrue("weekly_digest") then return nil end
     local now = os.time()
     local last = self.settings:readSetting("last_weekly_digest")
@@ -1831,56 +983,9 @@ function Substack:maybeWeeklyDigest()
     self.settings:saveSetting("last_weekly_digest", now)
     self.settings:flush()
     if #items < 2 then return nil end -- not worth a digest
-    Trapper:info(T(_("Building your weekly digest (%1 articles)…"), #items))
-    local n = Epub.buildDigest(path, title, items)
-    return n and path or nil
+    return items, title, path
 end
 
---- Saved digests, newest first. Works offline.
-function Substack:showDigests()
-    local dir = self:getDownloadDir() .. "/Digests"
-    local function build()
-        local files = {}
-        if lfs.attributes(dir, "mode") == "directory" then
-            for name in lfs.dir(dir) do
-                if name:match("%.epub$") then
-                    local full = dir .. "/" .. name
-                    files[#files + 1] = { path = full, name = name:gsub("%.epub$", ""),
-                                          t = lfs.attributes(full, "modification") or 0 }
-                end
-            end
-        end
-        table.sort(files, function(a, b) return a.t > b.t end)
-        local items = {}
-        for _i, f in ipairs(files) do
-            items[#items + 1] = {
-                text = f.name,
-                mandatory = os.date("%Y-%m-%d", f.t),
-                action = function() self:openFile(f.path, { kind = "digests" }) end,
-                hold_action = function()
-                    UIManager:show(ConfirmBox:new{
-                        text = T(_("Delete “%1”?"), f.name),
-                        ok_text = _("Delete"),
-                        ok_callback = function()
-                            os.remove(f.path)
-                            local sdr = f.path:gsub("%.epub$", ".sdr")
-                            if lfs.attributes(sdr, "mode") == "directory" then
-                                for n in lfs.dir(sdr) do
-                                    if n ~= "." and n ~= ".." then os.remove(sdr .. "/" .. n) end
-                                end
-                                lfs.rmdir(sdr)
-                            end
-                            self:refreshMenus()
-                        end,
-                    })
-                end,
-            }
-        end
-        if #items == 0 then items[1] = { text = _("No digests yet. Make one, or turn on the weekly digest in Settings.") } end
-        return items
-    end
-    self:newMenu(_("Digests"), build)
-end
 
 ---------------------------------------------------------------------------
 -- Exports: highlights, backup & restore
@@ -2142,160 +1247,9 @@ function Substack:addPublicationDialog(on_done)
     dialog:onShowKeyboard()
 end
 
-function Substack:showPublications()
-    local menu
-    local function build()
-        local items = { { text = _("+ Add publication…"), keep_open = true, action = function()
-            self:addPublicationDialog(function() if menu then menu:switchItemTable(nil, build()) end end)
-        end } }
-        if self:isLoggedIn() then
-            items[#items + 1] = { text = _("+ Import my subscriptions & the people I follow"), keep_open = true, action = function() self:importSubscriptions() end }
-        end
-        if #self.people > 0 then
-            items[#items + 1] = {
-                text = T(_("People you follow (%1) ›"), #self.people),
-                mandatory = _("no publication"),
-                keep_open = true,
-                action = function() self:showPeople() end,
-            }
-        end
-        for i, pub in ipairs(self.publications) do
-            local c = self:cached(pub.host)
-            local latest = c and c.posts and c.posts[1] and postDate(c.posts[1])
-            items[#items + 1] = {
-                text = pubLabel(pub) .. (pub.muted and _("  (muted)") or (pub.auto == false and _("  (no auto-download)") or "")),
-                mandatory = latest or "",
-                -- Keep the publication list underneath, so Back returns to it.
-                keep_open = true,
-                action = function() self:showArchive(pub) end,
-                hold_action = function()
-                    buttonDialog(pubLabel(pub) .. "\n" .. pub.host, {
-                        { { pub.muted and _("Unmute") or _("Mute (hide from Inbox, no downloads)"), function()
-                            -- Muted: still browsable here, but nothing lands in the Inbox.
-                            pub.muted = (not pub.muted) or nil
-                            self:saveSettings()
-                            self:applyLibraryPrefs()
-                            menu:switchItemTable(nil, build(), -1)
-                            showMsg(pub.muted and T(_("%1 muted. Its posts stay out of your Inbox; open it here any time."), pub.name)
-                                or T(_("%1 unmuted."), pub.name), 2)
-                        end } },
-                        { { pub.auto == false and _("Turn on auto-download on sync") or _("Turn off auto-download on sync"), function()
-                            pub.auto = (pub.auto == false) and nil or false
-                            self:saveSettings()
-                            menu:switchItemTable(nil, build(), -1)
-                        end } },
-                        { { T(_("Publications %1 recommends"), pub.name), function() self:showRecommendations({ pub }) end } },
-                        { { _("Unfollow"), function()
-                            UIManager:show(ConfirmBox:new{
-                                text = T(_("Stop following %1? Saved articles stay."), pub.name),
-                                ok_text = _("Unfollow"),
-                                ok_callback = function()
-                                    table.remove(self.publications, i)
-                                    self:saveSettings()
-                                    menu:switchItemTable(nil, build(), -1)
-                                end,
-                            })
-                        end } },
-                    })
-                end,
-            }
-        end
-        if #self.publications == 0 then
-            items[#items + 1] = { text = _("You don't follow any publications yet.") }
-        end
-        return items
-    end
-    menu = self:newMenu(T(_("Publications (%1)"), #self.publications), build)
-    menu.rebuild_title = function() return T(_("Publications (%1)"), #self.publications) end
-end
 
---- People you follow who have no publication of their own.
-function Substack:showPeople()
-    local menu
-    local function build()
-        local items = {}
-        for i, person in ipairs(self.people) do
-            local who = SH.whoLabel(person.name, person.handle)
-            items[#items + 1] = {
-                text = who .. (person.muted and _("  (muted)") or (person.auto == false and _("  (no auto-download)") or "")),
-                keep_open = true,
-                action = function() self:showPerson(person) end,
-                hold_action = function()
-                    buttonDialog(who, {
-                        { { person.muted and _("Unmute") or _("Mute (no downloads)"), function()
-                            person.muted = (not person.muted) or nil
-                            self:saveSettings()
-                            menu:switchItemTable(nil, build(), -1)
-                        end } },
-                        { { _("Unfollow (on this device)"), function()
-                            UIManager:show(ConfirmBox:new{
-                                text = T(_("Stop syncing %1 here? Saved articles stay. (This doesn't unfollow them on Substack.)"), who),
-                                ok_text = _("Unfollow"),
-                                ok_callback = function()
-                                    table.remove(self.people, i)
-                                    self:saveSettings()
-                                    menu:switchItemTable(nil, build(), -1)
-                                end,
-                            })
-                        end } },
-                    })
-                end,
-            }
-        end
-        if #self.people == 0 then items[#items + 1] = { text = _("Nobody here. Import the people you follow from Publications.") } end
-        return items
-    end
-    menu = self:newMenu(T(_("People you follow (%1)"), #self.people), build)
-end
 
---- A person's recent posts (from their Substack profile).
-function Substack:showPerson(person)
-    local who = SH.whoLabel(person.name, person.handle)
-    self:online(function()
-        Trapper:info(T(_("Loading %1…"), who))
-        local feed, err = self.net:profileFeed(person.id)
-        Trapper:clear()
-        if not feed then
-            showMsg(T(_("Could not load %1:\n%2"), who, Net.friendly(err)))
-            return
-        end
-        local entries = {}
-        for _i, e in ipairs(feed.posts) do
-            local followed = self:pubByHost(e.host)
-            entries[#entries + 1] = {
-                post = e.post, show_pub = true,
-                pub = { host = e.host, name = followed and followed.name or e.pub_name or SH.displayName(e.host), handle = person.handle },
-            }
-        end
-        self:showPostList({ title = who, entries = entries, origin = { kind = "person", id = person.id } })
-    end)
-end
 
---- Shows a list of publications (search results, recommendations).
-function Substack:showPubList(title, pubs, note)
-    self:newMenu(title, function()
-        local items = {}
-        if note then items[#items + 1] = { text = note } end
-        for _i, p in ipairs(pubs) do
-            local following = self:pubByHost(p.host) ~= nil
-            items[#items + 1] = {
-                text = p.name .. (p.description and ("  — " .. p.description) or ""),
-                mandatory = following and _("following") or (p.count and p.count > 1 and ("×" .. p.count) or ""),
-                keep_open = true, -- Back returns to these results
-                action = function() self:showArchive({ host = p.host, name = p.name }) end,
-                hold_action = function()
-                    if following then
-                        showMsg(T(_("You already follow %1."), p.name), 2)
-                    else
-                        self:followPub(p.host, p.name)
-                    end
-                end,
-            }
-        end
-        if #pubs == 0 then items[#items + 1] = { text = _("Nothing found.") } end
-        return items
-    end)
-end
 
 function Substack:searchDialog()
     if not self:isLoggedIn() then
@@ -2317,7 +1271,7 @@ function Substack:searchDialog()
                     local pubs, err = self.net:searchPublications(q)
                     Trapper:clear()
                     if not pubs then showMsg(T(_("Search failed:\n%1"), Net.friendly(err))) return end
-                    self:showPubList(T(_("Results for “%1”"), q), pubs, _("Tap to preview · long-press to follow"))
+                    self:showPubList(T(_("Results for “%1”"), q), pubs)
                 end)
             end },
         }},
@@ -2364,7 +1318,7 @@ function Substack:showRecommendations(sources)
         end
         table.sort(list, function(a, b) return a.count > b.count end)
         local title = #sources == 1 and T(_("Recommended by %1"), sources[1].name) or _("Recommended for you")
-        self:showPubList(title, list, _("Tap to preview · long-press to follow"))
+        self:showPubList(title, list)
     end)
 end
 
@@ -2893,8 +1847,8 @@ end
 function Substack:settingsMenu()
     return {
         {
-            text = _("Sync automatically when Wi-Fi connects"),
-            help_text = _("At most every 3 hours. Tap the progress message to stop a sync."),
+            text = _("Sync automatically when online"),
+            help_text = _("At most every 3 hours, in the background: when Wi-Fi connects, when you come back to KOReader and when you open Substack."),
             checked_func = function() return self.settings:isTrue("auto_sync") end,
             callback = function()
                 self.settings:saveSetting("auto_sync", not self.settings:isTrue("auto_sync"))
@@ -2912,7 +1866,8 @@ function Substack:settingsMenu()
         },
         {
             text = _("Turn Wi-Fi off after syncing"),
-            help_text = _("Only when the sync switched Wi-Fi on. Saves battery."),
+            help_text = _("Only when the sync switched Wi-Fi on. Saves battery. Not available on devices where KOReader can't switch Wi-Fi itself, such as Android."),
+            enabled_func = function() return Device:hasSeamlessWifiToggle() end,
             checked_func = function() return self.settings:nilOrTrue("wifi_off_after_sync") end,
             callback = function()
                 self.settings:saveSetting("wifi_off_after_sync", not self.settings:nilOrTrue("wifi_off_after_sync"))
@@ -3034,7 +1989,7 @@ function Substack:settingsMenu()
         {
             text = _("Gesture shortcuts…"),
             callback = function()
-                showMsg(_("You can put Sync, Inbox, Next unread and Latest posts on a tap or swipe:\n\nSettings (⚙) → Taps and gestures → Gesture manager → pick a gesture → General → Substack: …"))
+                showMsg(_("You can put Substack, Sync, Next unread, Saved posts and more on a tap or swipe:\n\nSettings (⚙) → Taps and gestures → Gesture manager → pick a gesture → General → Substack: …"))
             end,
         },
     }
@@ -3100,6 +2055,14 @@ function Substack:about()
     }, "\n"))
 end
 
+function Substack:discoverMenu()
+    return {
+        { text = _("Search publications…"), callback = function() self:searchDialog() end },
+        { text = _("Recommended for you"), callback = function() self:showRecommendations() end },
+        { text = _("Add publication by address…"), callback = function() self:addPublicationDialog() end },
+    }
+end
+
 function Substack:mainMenuItems()
     local items = {}
     local in_article = self.ui and self.ui.document and self.ui.document.file and self.library:get(self.ui.document.file)
@@ -3122,26 +2085,20 @@ function Substack:mainMenuItems()
         {
             text_func = function()
                 self:scanLibrary()
-                return T(_("Inbox (%1 unread)"), self.library:unreadCount())
+                return T(_("Open Substack (%1 unread)"), self.library:unreadCount())
             end,
-            callback = function() self:showLibraryList("inbox") end,
+            callback = function() self:showHome() end,
         },
-        { text = _("My reading (stats)"), callback = function() self:showDashboard() end },
         {
-            text_func = function() return T(_("Sync now (last: %1)"), ago(self.settings:readSetting("last_sync"))) end,
+            text_func = function()
+                local running = Sync.statusText()
+                if running then return T(_("Stop syncing (%1)"), running) end
+                return T(_("Sync now (last: %1)"), ago(self.settings:readSetting("last_sync")))
+            end,
             callback = function() self:sync() end,
-            separator = true,
         },
-        { text = _("Publications"), callback = function() self:showPublications() end },
-        { text = _("Latest from all publications"), callback = function() self:showLatest() end },
-        { text = _("Saved on Substack (from your phone)"), callback = function() self:showSavedOnSubstack() end, separator = true },
-        {
-            text = _("Discover"),
-            sub_item_table = {
-                { text = _("Search publications…"), callback = function() self:searchDialog() end },
-                { text = _("Recommended for you"), callback = function() self:showRecommendations() end },
-            },
-        },
+        { text = _("My reading (stats)"), callback = function() self:showDashboard() end, separator = true },
+        { text = _("Discover"), sub_item_table_func = function() return self:discoverMenu() end },
         { text = _("Library"), sub_item_table_func = function() return self:libraryMenu() end },
         {
             text_func = function()
@@ -3164,5 +2121,7 @@ function Substack:addToMainMenu(menu_items)
         sub_item_table_func = function() return self:mainMenuItems() end,
     }
 end
+
+require("substack_home")(Substack, Shared)
 
 return Substack

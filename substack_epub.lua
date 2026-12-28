@@ -157,7 +157,9 @@ end
 --       images = { {name=, path=}, ... }, cover = {name=, path=} | nil,
 --       comments = XHTML fragment | nil }
 function M.buildArticle(out_path, a)
-    local tmp = out_path .. ".part"
+    -- The background sync and the foreground use different endings, so they
+    -- can't write into each other's half-finished file.
+    local tmp = out_path .. (a.part_suffix or ".part")
     local zip, err = Zip.newWriter(tmp)
     if not zip then return nil, err end
     zip:add("mimetype", "application/epub+zip")

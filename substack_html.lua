@@ -284,6 +284,13 @@ function M.feedTitle(xml)
     return xmlText(head:match("<title>(.-)</title>"))
 end
 
+--- The publication's logo from its RSS feed (<channel><image><url>), or nil.
+function M.feedLogo(xml)
+    local image = type(xml) == "string" and (xml:match("^(.-)<item>") or xml):match("<image>(.-)</image>")
+    local url = image and image:match("<url>%s*(.-)%s*</url>")
+    return url and url:match("^https?://") and (url:gsub("&amp;", "&")) or nil
+end
+
 --- "how-authors-are-using-substack" -> "How authors are using substack"
 function M.titleFromSlug(slug)
     local s = tostring(slug or ""):gsub("%-%d+$", ""):gsub("[%-_]+", " ")
@@ -444,6 +451,17 @@ function M.cdnUrl(url, width)
             "/image/fetch/w_" .. width .. ",c_limit,f_jpg,q_auto:good,fl_progressive:steep/", 1)
     end
     return url
+end
+
+--- Small square crop of an image, for the article lists.
+function M.thumbUrl(url, size)
+    local params = string.format("w_%d,h_%d,c_fill,g_auto,f_jpg,q_auto:good", size, size)
+    local base = "https://substackcdn.com/image/fetch/" .. params .. "/"
+    -- Already a CDN address: keep only the original image's (encoded) address.
+    local original = url:match("substackcdn%.com/image/fetch/.-/(https?%%3[Aa].+)$")
+        or url:match("substackcdn%.com/image/fetch/.-/(https?://.+)$")
+    if original then return base .. original end
+    return base .. url:gsub("[^%w%-%._~]", function(c) return string.format("%%%02X", c:byte()) end)
 end
 
 local function imgSrc(tag)

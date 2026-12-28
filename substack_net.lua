@@ -24,7 +24,7 @@ do
 end
 
 local USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) "
-    .. "Chrome/124.0 Safari/537.36 KOReader-Substack/2.5"
+    .. "Chrome/124.0 Safari/537.36 KOReader-Substack/3.0"
 
 local Net = {}
 Net.__index = Net
@@ -701,11 +701,12 @@ function Net:person(user_id)
     return out
 end
 
---- Real publication name from its RSS feed (for publications added by
--- address, which otherwise only show their subdomain).
-function Net:publicationName(host)
+--- Real publication name and logo from its RSS feed (publications added by
+-- address otherwise only show their subdomain). Returns name|nil, logo|nil, reached.
+function Net:publicationInfo(host)
     local body = self:get(string.format("https://%s/feed", host), nil, false)
-    return body and SH.feedTitle(body) or nil
+    if not body then return nil, nil, false end
+    return SH.feedTitle(body), SH.feedLogo(body), true
 end
 
 --- GET a list endpoint whose "limit" Substack validates against an

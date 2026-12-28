@@ -417,13 +417,14 @@ end
 
 --- After saving `path`: remove older copies of the same post (same
 -- publication + slug, different file, e.g. because the title changed on
--- Substack), carrying over what the person did with them. Returns how many.
-function Library:removeOlderCopies(path)
+-- Substack), carrying over what the person did with them. `except` (the file
+-- being read right now) is left alone. Returns how many.
+function Library:removeOlderCopies(path, except)
     local a = self.articles[path]
     if not a or not a.host or not a.slug then return 0 end
     local n = 0
     for other, b in pairs(self.articles) do
-        if other ~= path and b.host == a.host and b.slug == a.slug then
+        if other ~= path and other ~= except and b.host == a.host and b.slug == a.slug then
             a.kept = a.kept or b.kept
             a.override = a.override or b.override
             a.opened_at = a.opened_at or b.opened_at
@@ -438,15 +439,15 @@ function Library:removeOlderCopies(path)
     return n
 end
 
---- Deletes finished articles older than `days` (kept or highlighted ones are spared).
--- Returns number deleted.
-function Library:cleanup(days)
+--- Deletes finished articles older than `days` (kept or highlighted ones are spared,
+-- and so is `except`, the file being read right now). Returns number deleted.
+function Library:cleanup(days, except)
     if not days or days <= 0 then return 0 end
     local cutoff = self.now() - days * 86400
     local n = 0
     for _, e in ipairs(self:list("archive")) do
         local a = e.meta
-        if not a.kept and not e.highlights and (a.finished_at or self.now()) < cutoff then
+        if e.path ~= except and not a.kept and not e.highlights and (a.finished_at or self.now()) < cutoff then
             self:delete(e.path)
             n = n + 1
         end
