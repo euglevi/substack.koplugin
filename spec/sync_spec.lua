@@ -84,6 +84,17 @@ return {
         t.eq(#recs.saved_list[1].entries, 1) t.eq(recs.person, nil)
         commit(pubs, recs, true) t.eq(pubs[1].last_seen, "2026-12-03")
     end,
+    ["a post added or removed during a sync survives its older saved list"] = function(t)
+        local function e(id, host) return { host = host or "h", name = "H", post = { id = id, slug = "s" .. id } } end
+        local p, state, kept = plugin({}), Sync.newState("saved"), nil
+        p.cache.saveSetting = function(_, _k, v) kept = v end
+        p.saved_changes = { { entry = e(9), saved = false, at = state.started - 3600 },
+                            { entry = e(3), saved = true, at = state.started + 1 }, { entry = e(1, "other.com"), saved = false, at = state.started + 2 } }
+        Sync.apply(p, state, { t = "saved_list", entries = { e(1), e(2), e(9) } })
+        local ids = {}
+        for i, x in ipairs(kept.entries) do ids[i] = x.post.id end
+        t.eq(ids, { 3, 2, 9 })
+    end,
     ["last-seen moves on only after a complete, successful sync"] = function(t)
         local pubs = { pub("a") }
         local _, recs = run{ pubs = pubs, posts = { a = A } }

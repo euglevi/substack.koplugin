@@ -233,7 +233,23 @@ end
 
 function Sync.newState(mode)
     return { mode = mode or "full", saved = 0, failed = {}, skipped = 0, pubs_seen = {}, people_seen = {},
-             retry_pubs = {}, retry_people = {}, checked = 0, fresh = 0 }
+             retry_pubs = {}, retry_people = {}, checked = 0, fresh = 0, started = os.time() }
+end
+
+--- Puts one post in (at the top) or out of a saved list. entry = { host, name, post }
+function Sync.changeSaved(entries, entry, saved)
+    local out = {}
+    for _i, e in ipairs(entries) do
+        if not Sync.samePost(e, entry) then out[#out + 1] = e end
+    end
+    if saved then table.insert(out, 1, entry) end
+    return out
+end
+
+--- The same post can be listed under two addresses, so its number decides.
+function Sync.samePost(a, b)
+    if a.post.id and b.post.id then return a.post.id == b.post.id end
+    return a.host == b.host and a.post.slug == b.post.slug
 end
 
 --- Applies one record from Sync.task to the plugin's data.
@@ -276,7 +292,12 @@ function Sync.apply(plugin, state, r)
         state.failed[#state.failed + 1] = r.name
         if r.account and r.err:find("HTTP 40[13]") then state.session_expired = true end
     elseif r.t == "saved_list" then
-        plugin.cache:saveSetting("_saved", { entries = r.entries, fetched = os.time() })
+        local entries = r.entries
+        -- The list may have been read before a post was added or removed here.
+        for _i, c in ipairs(plugin.saved_changes or {}) do
+            if c.at >= state.started - 60 then entries = Sync.changeSaved(entries, c.entry, c.saved) end
+        end
+        plugin.cache:saveSetting("_saved", { entries = entries, fetched = os.time() })
         state.saved_list = true
     elseif r.t == "saved_failed" then
         if r.err:find("HTTP 40[13]") then state.session_expired = true end

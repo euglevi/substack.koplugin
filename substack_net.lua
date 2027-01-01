@@ -262,7 +262,8 @@ end
 
 --- Single POST without redirects. Returns code, headers, body.
 -- cookie (optional): a "name=value; name2=value2" string to send along.
-function Net:post(url, body, cookie)
+-- method (optional): another method, e.g. "DELETE".
+function Net:post(url, body, cookie, method)
     local chunks = {}
     local headers = {
         ["User-Agent"] = USER_AGENT,
@@ -278,7 +279,7 @@ function Net:post(url, body, cookie)
     socketutil:set_timeout(socketutil.LARGE_BLOCK_TIMEOUT or 10, socketutil.LARGE_TOTAL_TIMEOUT or 30)
     local code, resp_headers = socket.skip(1, http.request{
         url = url,
-        method = "POST",
+        method = method or "POST",
         headers = headers,
         source = ltn12.source.string(body),
         sink = ltn12.sink.table(chunks),
@@ -747,6 +748,25 @@ function Net:savedPosts(limit)
         end
     end
     return out
+end
+
+--- Adds a post to the account's saved posts, or removes it: what the bookmark
+-- button on Substack's website does. Returns true, or nil, err.
+function Net:setPostSaved(post_id, saved)
+    local cookie = self:cookie()
+    if not cookie then return nil, "HTTP 401" end
+    local body = string.format('{"post_id":%d,"surface":"post-viewer"}', post_id)
+    local code, _headers, reply
+    for attempt = 1, 3 do
+        code, _headers, reply = self:post("https://substack.com/api/v1/posts/saved", body, cookie, saved and "POST" or "DELETE")
+        -- (Doing it twice does no harm, so a lost connection can just be retried.)
+        if type(code) == "number" or not isTransientNetError(code) or attempt == 3 then break end
+        pause(2 * attempt)
+    end
+    if type(code) ~= "number" then return nil, tostring(code) end
+    if code >= 200 and code < 300 then return true end
+    logger.warn("Substack: could not change saved post", post_id, code)
+    return nil, "HTTP " .. code .. "\n" .. snippet({ reply })
 end
 
 function Net.jsonString(s)

@@ -172,6 +172,14 @@ end
 -- Rows
 ---------------------------------------------------------------------------
 
+--- A downloaded article as an entry for the saved list.
+local function savedEntry(a)
+    return { host = a.host, name = a.publication or SH.displayName(a.host), post = {
+        id = tonumber(a.id), slug = a.slug, title = a.title, subtitle = a.subtitle, post_date = a.date,
+        wordcount = a.words, canonical_url = a.url, cover_image = a.cover_url,
+    } }
+end
+
 --- Row for a saved article. in_group: its writer's name is already shown above.
 function Substack:libraryItem(e, origin, in_group)
     local a = e.meta
@@ -185,7 +193,8 @@ function Substack:libraryItem(e, origin, in_group)
     local item
     item = {
         kind = "article", text = a.title or "?", subtitle = usefulSubtitle(a.subtitle),
-        meta = joined(not in_group and a.publication or nil, niceDate(a.date), SH.readingTime(a.words)),
+        meta = joined(not in_group and a.publication or nil, niceDate(a.date), SH.readingTime(a.words),
+            a.host and self:inSavedList(savedEntry(a)) and _("Saved") or nil),
         right = right,
         progress = e.status == "reading" and (e.percent or 0) or nil,
         dim = e.status == "finished",
@@ -195,6 +204,71 @@ function Substack:libraryItem(e, origin, in_group)
         hold_action = function() origin.index = item.idx self:libraryItemMenu(e, origin) end,
     }
     return item
+end
+
+--- Is this post in the Saved list (as last seen)? entry = { host, post }
+function Substack:inSavedList(entry)
+    if not (self:isLoggedIn() and entry.host) then return false end
+    local c = self.cache:readSetting("_saved")
+    for _i, e in ipairs(c and c.entries or {}) do
+        if Sync.samePost(e, entry) then return true end
+    end
+    return false
+end
+
+--- Adds a post to the saved posts of the Substack account, or removes it. The
+-- list here only changes once Substack has accepted it, so the two agree.
+function Substack:setInSavedList(entry, saved)
+    if not self:isLoggedIn() then
+        showMsg(_("Sign in first: Saved is a list in your Substack account. See Account in the Substack menu."))
+        return
+    end
+    self:online(function()
+        Trapper:info(saved and _("Adding to Saved…") or _("Removing from Saved…"))
+        local id, err = entry.post.id, nil
+        if not id then -- downloaded by an old version
+            local post
+            post, err = self.net:post_(entry.host, entry.post.slug)
+            id = post and tonumber(post.id)
+            entry.post.id = id
+        end
+        local ok
+        if id then ok, err = self.net:setPostSaved(id, saved) end
+        Trapper:clear()
+        if not ok then
+            showMsg(T(saved and _("Could not add this to Saved.\n\n%1") or _("Could not remove this from Saved.\n\n%1"),
+                self.net.friendly(err)))
+            return
+        end
+        local c = self.cache:readSetting("_saved") or { entries = {}, fetched = 0 }
+        self.cache:saveSetting("_saved", { entries = Sync.changeSaved(c.entries or {}, entry, saved), fetched = c.fetched })
+        self.cache:flush()
+        table.insert(self.saved_changes, { entry = entry, saved = saved, at = os.time() })
+        self:refreshMenus()
+        showMsg(saved and _("Added to Saved, here and in the Substack app.")
+            or _("Removed from Saved, here and in the Substack app."), 2)
+    end)
+end
+
+--- Button for the long-press menus, or nil when signed out.
+function Substack:savedButton(entry)
+    if not self:isLoggedIn() or not (entry.host and entry.post.slug) then return nil end
+    local saved = self:inSavedList(entry)
+    return { saved and _("Remove from Saved") or _("Add to Saved"), function() self:setInSavedList(entry, not saved) end }
+end
+
+--- The same for the article that is open. Returns entry, or nil.
+function Substack:openArticleEntry()
+    local path = self:openFilePath()
+    local a = path and self.library:get(path)
+    return a and a.host and a.slug and savedEntry(a) or nil
+end
+
+function Substack:onSubstackToggleSaved()
+    local entry = self:openArticleEntry()
+    if not entry then return end
+    self:setInSavedList(entry, not self:inSavedList(entry))
+    return true
 end
 
 function Substack:libraryItemMenu(e, origin)
@@ -218,6 +292,8 @@ function Substack:libraryItemMenu(e, origin)
         self.library:setKept(e.path, not a.kept)
         self:refreshMenus()
     end } })
+    local bookmark = a.host and self:savedButton(savedEntry(a))
+    if bookmark then table.insert(rows, { bookmark }) end
     local more = {}
     if a.host and a.slug then
         -- Fetch the post again (e.g. after changing the image or comments setting).
@@ -270,6 +346,7 @@ end
 function Substack:postItem(entry)
     local post, pub, origin = entry.post, entry.pub, entry.origin
     local saved, path = self:isSaved(pub.name, post)
+    local pub_entry = { host = pub.host, name = pub.name, post = post }
     local status, percent
     if saved and self.library:get(path) then status, percent = self.library:status(path) end
     local right
@@ -284,7 +361,8 @@ function Substack:postItem(entry)
     item = {
         kind = "article", text = str(post.title) or str(post.slug) or "?", subtitle = usefulSubtitle(post.subtitle),
         meta = joined(entry.show_pub and pub.name or nil, niceDate(post.post_date), SH.readingTime(post.wordcount),
-            post.type == "podcast" and _("Audio") or nil, Fetch.isPaid(post) and _("Paid") or nil),
+            post.type == "podcast" and _("Audio") or nil, Fetch.isPaid(post) and _("Paid") or nil,
+            not (origin and origin.tab == "saved") and self:inSavedList(pub_entry) and _("Saved") or nil),
         right = right,
         progress = status == "reading" and percent or nil,
         dim = status == "finished",
@@ -296,8 +374,10 @@ function Substack:postItem(entry)
             if saved then
                 rows[1][2] = { _("Re-download"), function() self:openPost(pub.host, pub.name, post, true, false) end }
             else
-                rows[1][2] = { _("Save for later"), function() self:openPost(pub.host, pub.name, post, false, false) end }
+                rows[1][2] = { _("Download"), function() self:openPost(pub.host, pub.name, post, false, false) end }
             end
+            local bookmark = self:savedButton({ host = pub.host, name = pub.name, post = Fetch.slimPost(post) })
+            if bookmark then table.insert(rows, { bookmark }) end
             if not self:pubByHost(pub.host) then
                 table.insert(rows, { { T(_("Follow %1"), pub.name), function() self:followPub(pub.host, pub.name) end } })
             elseif entry.show_pub then
@@ -410,7 +490,7 @@ function Substack:tabEmpty(tab)
             return { text = _("Posts you bookmark in the Substack app on your phone appear here.\n\nSign in to see them."),
                      button = _("Sign in"), callback = function() self:signInDialog() end }
         end
-        return { text = _("No saved posts yet.\n\nBookmark a post in the Substack app and it appears here."),
+        return { text = _("No saved posts yet.\n\nLong-press a post and choose “Add to Saved”, or bookmark it in the Substack app."),
                  button = _("Refresh"), callback = function() Sync.start({ mode = "saved" }) end }
     end
     if new_here then

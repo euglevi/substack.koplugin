@@ -30,7 +30,7 @@ local Net = require("substack_net")
 local Export = require("substack_export")
 local Sync = require("substack_sync")
 
-local VERSION = "3.1"
+local VERSION = "3.2"
 -- Recent posts remembered per publication for offline browsing. Kept modest so
 -- the cache stays small even when following dozens of publications.
 local CACHE_PER_PUB = 40
@@ -111,6 +111,8 @@ function Substack:init()
     end
     self.settings, self.cache, self.library = Shared.settings, Shared.cache, Shared.library
     self.publications, self.people = Shared.publications, Shared.people
+    Shared.saved_changes = Shared.saved_changes or {}
+    self.saved_changes = Shared.saved_changes
     self.library:invalidate()
     self.net = Net.new(self.settings)
     Sync.plugin = self
@@ -317,6 +319,8 @@ function Substack:onDispatcherRegisterActions()
         { category = "none", event = "SubstackNextUnread", title = _("Substack: next unread article"), general = true })
     Dispatcher:registerAction("substack_close",
         { category = "none", event = "SubstackClose", title = _("Substack: close article (back to list)"), reader = true })
+    Dispatcher:registerAction("substack_toggle_saved",
+        { category = "none", event = "SubstackToggleSaved", title = _("Substack: add article to Saved (or remove it)"), reader = true })
     Dispatcher:registerAction("substack_latest",
         { category = "none", event = "SubstackLatest", title = _("Substack: latest posts"), general = true })
 end
@@ -829,7 +833,7 @@ function Substack:openPost(host, pub_name, stub, force, open, origin)
     if open == nil then open = true end
     local saved_already, path = self:isSaved(pub_name, stub)
     if saved_already and not force then
-        if open then self:openFile(path, origin) else showMsg(_("Already saved."), 2) end
+        if open then self:openFile(path, origin) else showMsg(_("Already downloaded."), 2) end
         return
     end
     self:online(function()
@@ -841,7 +845,7 @@ function Substack:openPost(host, pub_name, stub, force, open, origin)
             self:openFile(saved, origin)
         else
             self:refreshMenus()
-            showMsg(_("Saved for offline reading."), 2)
+            showMsg(_("Downloaded to your Inbox."), 2)
         end
     end)
 end
@@ -1884,7 +1888,7 @@ function Substack:settingsMenu()
         },
         {
             text = _("Download new posts automatically"),
-            help_text = _("Off: a sync only refreshes the lists, and you choose under Latest. Tap a post to download and read it, or long-press it to save it for later. Posts by people you follow who have no publication of their own aren't in Latest; find those under Publications."),
+            help_text = _("Off: a sync only refreshes the lists, and you choose under Latest. Tap a post to download and read it, or long-press it to download it for later. Posts by people you follow who have no publication of their own aren't in Latest; find those under Publications."),
             checked_func = function() return self.settings:nilOrTrue("auto_download") end,
             callback = function()
                 self.settings:saveSetting("auto_download", not self.settings:nilOrTrue("auto_download"))
@@ -2149,6 +2153,13 @@ function Substack:mainMenuItems()
             table.insert(items, { text = T(_("Follow %1"), a.publication or a.host), callback = function()
                 self:followPub(a.host, a.publication)
             end })
+        end
+        local entry = self:isLoggedIn() and self:openArticleEntry()
+        if entry then
+            table.insert(items, {
+                text_func = function() return self:inSavedList(entry) and _("Remove from Saved") or _("Add to Saved") end,
+                callback = function() self:setInSavedList(entry, not self:inSavedList(entry)) end,
+            })
         end
         items[#items].separator = true
     end
